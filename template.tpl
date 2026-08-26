@@ -311,6 +311,13 @@ if (!data.projectId || !data.datasetId || !data.tableId) {
       if (paramObj._gl && !eventRow._gl) eventRow._gl = paramObj._gl;
       if (paramObj.utm_source_platform && !eventRow.source_platform) eventRow.source_platform = paramObj.utm_source_platform;
       if (paramObj.utm_id && !eventRow.campaign_id) eventRow.campaign_id = paramObj.utm_id;
+      if (paramObj.utm_source && !eventRow.source) eventRow.source = paramObj.utm_source;
+      if (paramObj.utm_medium && !eventRow.medium) eventRow.medium = paramObj.utm_medium;
+      if (paramObj.utm_campaign && !eventRow.campaign) eventRow.campaign = paramObj.utm_campaign;
+      if (paramObj.utm_term && !eventRow.term) eventRow.term = paramObj.utm_term;
+      if (paramObj.utm_content && !eventRow.content) eventRow.content = paramObj.utm_content;
+      if (paramObj.utm_creative_format && !eventRow.creative_format) eventRow.creative_format = paramObj.utm_creative_format;
+      if (paramObj.utm_marketing_tactic && !eventRow.marketing_tactic) eventRow.marketing_tactic = paramObj.utm_marketing_tactic;
 
       // Normalize keys: convert hyphens to underscores and remove known prefixes
       for (const param in eventRow) {
@@ -329,7 +336,7 @@ if (!data.projectId || !data.datasetId || !data.tableId) {
       }
 
       if (eventRow.seg !== undefined && eventRow.session_engagement === undefined) {
-        eventRow.session_engagement = eventRow.seg;
+        eventRow.session_engagement = makeString(eventRow.seg);
       }
 
       // Resolve measurement ID
@@ -344,7 +351,12 @@ if (!data.projectId || !data.datasetId || !data.tableId) {
       const eventParams = [];
       const seenParamKeys = {};
       for (const key in eventRow) {
-        if (key.indexOf('-') === -1 && key.indexOf('x_ga_') !== 0 && key[0] !== '_' &&
+        if (key.indexOf('-') === -1 &&
+            key.indexOf('.') === -1 &&
+            key.indexOf('x_ga_') !== 0 &&
+            key.indexOf('mp2_') !== 0 &&
+            key.indexOf('utm_') !== 0 &&
+            key[0] !== '_' &&
             topLevelKeys.indexOf(key) === -1 && nonParamKeys.indexOf(key) === -1) {
           const paramValue = makeParamValue(eventRow[key]);
           if (paramValue) {
@@ -383,13 +395,15 @@ if (!data.projectId || !data.datasetId || !data.tableId) {
       eventRow.user_properties = userProps;
 
       // Check measurement ID filter
-      if (data.measurementId === '*' || eventRow.measurement_id === data.measurementId) {
+      const filterMeasurementId = data.measurementId || '*';
+      if (filterMeasurementId === '*' || eventRow.measurement_id === filterMeasurementId) {
         matchedRows.push(eventRow);
       }
     }
 
+    const filterMeasurementId = data.measurementId || '*';
     if (matchedRows.length === 0) {
-      log('GA4 to BigQuery: No events matched the Measurement ID filter (' + data.measurementId + ').');
+      log('GA4 to BigQuery: No events matched the Measurement ID filter (' + filterMeasurementId + ').');
       data.gtmOnSuccess();
     } else {
       BigQuery.insert(connectionInfo, matchedRows, options)
@@ -543,10 +557,151 @@ ___SERVER_PERMISSIONS___
 
 ___TESTS___
 
-scenarios: []
+scenarios:
+- name: Missing required configuration fails tag
+  code: |
+    const mockData = {
+      projectId: '',
+      datasetId: 'analytics',
+      tableId: 'events'
+    };
+
+    runCode(mockData);
+
+    assertApi('logToConsole').wasCalled();
+    assertApi('gtmOnFailure').wasCalled();
+- name: Non-MPv2 request completes with success without writing
+  code: |
+    const mockData = {
+      projectId: 'my-project',
+      datasetId: 'analytics',
+      tableId: 'events'
+    };
+
+    mock('isRequestMpv2', () => false);
+
+    runCode(mockData);
+
+    assertApi('gtmOnSuccess').wasCalled();
+- name: Successfully processes and inserts MPv2 events into BigQuery
+  code: |
+    const mockData = {
+      projectId: 'my-project',
+      datasetId: 'analytics',
+      tableId: 'events',
+      measurementId: '*',
+      collectIp: true
+    };
+
+    const Promise = require('Promise');
+
+    mock('isRequestMpv2', () => true);
+    mock('extractEventsFromMpv2', () => [{
+      event_name: 'page_view',
+      'x-ga-measurement_id': 'G-123456',
+      seg: 1,
+      page_location: 'https://example.com/home',
+      custom_score: 42,
+      'ep.title': 'Home',
+      'mp2_temp': 'val'
+    }]);
+    mock('getRequestQueryParameters', () => ({
+      tid: 'G-123456',
+      utm_source: 'google',
+      utm_medium: 'cpc',
+      gcd: '13t3t3t2t5',
+      'ep.search_term': 'test'
+    }));
+    mock('getRequestHeader', (header) => header === 'user-agent' ? 'Mozilla/5.0' : undefined);
+    mock('getRemoteAddress', () => '1.2.3.4');
+    mock('getTimestampMillis', () => 1700000000000);
+
+    let insertedRows = [];
+    mock('BigQuery', {
+      insert: (conn, rows, opts) => {
+        insertedRows = rows;
+        return Promise.create((resolve) => {
+          resolve({ success: true });
+        });
+      }
+    });
+
+    runCode(mockData);
+
+    assertApi('gtmOnSuccess').wasCalled();
+    assertThat(insertedRows.length).isEqualTo(1);
+    assertThat(insertedRows[0].source).isEqualTo('google');
+    assertThat(insertedRows[0].medium).isEqualTo('cpc');
+    assertThat(insertedRows[0].session_engagement).isEqualTo('1');
+    assertThat(insertedRows[0].gcd).isEqualTo('13t3t3t2t5');
+    assertThat(insertedRows[0].ip_address).isEqualTo('1.2.3.4');
+    assertThat(insertedRows[0].measurement_id).isEqualTo('G-123456');
+- name: Measurement ID filter drops non-matching events
+  code: |
+    const mockData = {
+      projectId: 'my-project',
+      datasetId: 'analytics',
+      tableId: 'events',
+      measurementId: 'G-MATCHED'
+    };
+
+    const Promise = require('Promise');
+
+    mock('isRequestMpv2', () => true);
+    mock('extractEventsFromMpv2', () => [{
+      event_name: 'page_view',
+      measurement_id: 'G-OTHER'
+    }]);
+    mock('getRequestQueryParameters', () => ({}));
+
+    let inserted = false;
+    mock('BigQuery', {
+      insert: (conn, rows, opts) => {
+        inserted = true;
+        return Promise.create((resolve) => {
+          resolve({ success: true });
+        });
+      }
+    });
+
+    runCode(mockData);
+
+    assertApi('gtmOnSuccess').wasCalled();
+    assertThat(inserted).isEqualTo(false);
+- name: Empty or undefined measurement ID defaults to wildcard
+  code: |
+    const mockData = {
+      projectId: 'my-project',
+      datasetId: 'analytics',
+      tableId: 'events',
+      measurementId: ''
+    };
+
+    const Promise = require('Promise');
+
+    mock('isRequestMpv2', () => true);
+    mock('extractEventsFromMpv2', () => [{
+      event_name: 'page_view',
+      measurement_id: 'G-ANY'
+    }]);
+    mock('getRequestQueryParameters', () => ({}));
+
+    let inserted = false;
+    mock('BigQuery', {
+      insert: (conn, rows, opts) => {
+        inserted = true;
+        return Promise.create((resolve) => {
+          resolve({ success: true });
+        });
+      }
+    });
+
+    runCode(mockData);
+
+    assertThat(inserted).isEqualTo(true);
 setup: ''
 
 
 ___NOTES___
 
-Updated with support for batch events, Consent Mode v2 (gcd), Google Ads (gad_source), DMA signals, and async promise lifecycle.
+Updated with support for batch events, Consent Mode v2 (gcd), Google Ads (gad_source), DMA signals, async promise lifecycle, and comprehensive unit tests.

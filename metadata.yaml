@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-homepage: "https://www.github.com/cloudymoma/sgtm-ga4-to-bigquery"
-documentation: "https://www.github.com/cloudymoma/sgtm-ga4-to-bigquery/README.md"
+homepage: "https://github.com/cloudymoma/sgtm-ga4-to-bigquery"
+documentation: "https://github.com/cloudymoma/sgtm-ga4-to-bigquery/README.md"
 versions:
+  - sha: 98c570e031e616c7e7af89625081dd3d8545a2be
+    changeNotes: Modernize template with batch event support, Consent Mode v2, Google Ads attribution, and async promises.
   - sha: 531c4dee23f14ee6b4e8dc48bfca2a75104b4340
     changeNotes: Initial release.

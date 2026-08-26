@@ -19,26 +19,50 @@
 
 set -e
 
-echo "~~~~~~~~ Welcome ~~~~~~~~~~"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-read -p "Please enter your GCP PROJECT ID: " project_id
+while [ -z "$project_id" ]; do
+  read -p "Please enter your GCP PROJECT ID: " project_id
+  if [ -z "$project_id" ]; then
+    echo "ERROR: GCP Project ID cannot be empty. Please try again."
+  fi
+done
+
 echo "Enabling required APIs."
 gcloud services enable bigquery.googleapis.com --async --project="$project_id" || \
     echo "WARNING: Could not enable bigquery.googleapis.com (it may already be enabled). Continuing."
+
 read -p "Please enter BigQuery location/region [default: US]: " location
 location=${location:-US}
-read -p "Please enter a new BigQuery dataset name (cannot include spaces): " dataset_id
+
+while [ -z "$dataset_id" ] || [[ "$dataset_id" =~ \  ]]; do
+  read -p "Please enter a new BigQuery dataset name (cannot include spaces): " dataset_id
+  if [ -z "$dataset_id" ]; then
+    echo "ERROR: BigQuery dataset name cannot be empty. Please try again."
+  elif [[ "$dataset_id" =~ \  ]]; then
+    echo "ERROR: BigQuery dataset name cannot include spaces. Please try again."
+  fi
+done
+
 echo "~~~~~~~~ Creating BigQuery Dataset ~~~~~~~~~~"
 bq mk --location="$location" -d "$project_id:$dataset_id"
 echo "~~~~~~~~ BigQuery Dataset Created ~~~~~~~~~~"
 
-read -p "Please enter a new BigQuery table name (cannot include spaces): " table_id
+while [ -z "$table_id" ] || [[ "$table_id" =~ \  ]]; do
+  read -p "Please enter a new BigQuery table name (cannot include spaces): " table_id
+  if [ -z "$table_id" ]; then
+    echo "ERROR: BigQuery table name cannot be empty. Please try again."
+  elif [[ "$table_id" =~ \  ]]; then
+    echo "ERROR: BigQuery table name cannot include spaces. Please try again."
+  fi
+done
+
 echo "~~~~~~~~ Creating BigQuery Table ~~~~~~~~~~"
 bq mk -t \
     --location="$location" \
     --time_partitioning_type=DAY \
     --clustering_fields=event_name,ga_session_id \
-    --schema=./sgtm_ga4_to_bigquery_schema.json \
+    --schema="$SCRIPT_DIR/sgtm_ga4_to_bigquery_schema.json" \
     "$project_id:$dataset_id.$table_id"
 echo "~~~~~~~~ BigQuery Table Created ~~~~~~~~~~"
 
