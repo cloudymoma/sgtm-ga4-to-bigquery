@@ -121,6 +121,11 @@
   },
   {
     "mode":"NULLABLE",
+    "name":"dma_cps",
+    "type":"STRING"
+  },
+  {
+    "mode":"NULLABLE",
     "name":"npa",
     "type":"STRING"
   },

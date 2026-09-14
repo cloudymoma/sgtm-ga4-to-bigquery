@@ -179,6 +179,7 @@ if (!data.projectId || !data.datasetId || !data.tableId) {
       'gcs',
       'gcd',
       'dma',
+      'dma_cps',
       'npa',
       'gad_source',
       'source_platform',
@@ -200,6 +201,9 @@ if (!data.projectId || !data.datasetId || !data.tableId) {
     // Keys on an extracted event that are handled explicitly or internal to
     // the tag, and must never be turned into event_params entries.
     const nonParamKeys = [
+      'v',
+      'gtm',
+      'tft',
       'event_timestamp',
       'user_agent',
       'ip_address',
@@ -302,6 +306,7 @@ if (!data.projectId || !data.datasetId || !data.tableId) {
       if (paramObj.gcs && !eventRow.gcs) eventRow.gcs = paramObj.gcs;
       if (paramObj.gad_source && !eventRow.gad_source) eventRow.gad_source = paramObj.gad_source;
       if (paramObj.dma && !eventRow.dma) eventRow.dma = paramObj.dma;
+      if (paramObj.dma_cps && !eventRow.dma_cps) eventRow.dma_cps = paramObj.dma_cps;
       if (paramObj.npa && !eventRow.npa) eventRow.npa = paramObj.npa;
       if (paramObj.gclid && !eventRow.gclid) eventRow.gclid = paramObj.gclid;
       if (paramObj.dclid && !eventRow.dclid) eventRow.dclid = paramObj.dclid;
@@ -309,6 +314,9 @@ if (!data.projectId || !data.datasetId || !data.tableId) {
       if (paramObj.wbraid && !eventRow.wbraid) eventRow.wbraid = paramObj.wbraid;
       if (paramObj.gclsrc && !eventRow.gclsrc) eventRow.gclsrc = paramObj.gclsrc;
       if (paramObj._gl && !eventRow._gl) eventRow._gl = paramObj._gl;
+      if (paramObj.v && !eventRow.protocol_version) eventRow.protocol_version = makeString(paramObj.v);
+      if (paramObj.gtm && !eventRow.gtm_version) eventRow.gtm_version = makeString(paramObj.gtm);
+      if (paramObj._s !== undefined && eventRow.request_count === undefined) eventRow.request_count = makeInteger(paramObj._s);
       if (paramObj.utm_source_platform && !eventRow.source_platform) eventRow.source_platform = paramObj.utm_source_platform;
       if (paramObj.utm_id && !eventRow.campaign_id) eventRow.campaign_id = paramObj.utm_id;
       if (paramObj.utm_source && !eventRow.source) eventRow.source = paramObj.utm_source;
@@ -335,12 +343,23 @@ if (!data.projectId || !data.datasetId || !data.tableId) {
         eventRow[newParam] = eventRow[param];
       }
 
-      if (eventRow.seg !== undefined && eventRow.session_engagement === undefined) {
+      if (eventRow.session_engagement !== undefined) {
+        eventRow.session_engagement = makeString(eventRow.session_engagement);
+      } else if (eventRow.seg !== undefined) {
         eventRow.session_engagement = makeString(eventRow.seg);
+      }
+      if (eventRow.ga_session_id !== undefined) {
+        eventRow.ga_session_id = makeString(eventRow.ga_session_id);
+      }
+      if (eventRow.client_id !== undefined) {
+        eventRow.client_id = makeString(eventRow.client_id);
+      }
+      if (eventRow.user_id !== undefined) {
+        eventRow.user_id = makeString(eventRow.user_id);
       }
 
       // Resolve measurement ID
-      const eventMeasurementId = eventRow.measurement_id || eventRow['x-ga-measurement_id'] || paramObj.tid;
+      const eventMeasurementId = eventRow.measurement_id || eventRow['x-ga-measurement_id'] || eventRow.tid || paramObj.tid;
       if (eventMeasurementId) {
         eventRow.measurement_id = eventMeasurementId;
       }
@@ -599,6 +618,7 @@ scenarios:
     mock('extractEventsFromMpv2', () => [{
       event_name: 'page_view',
       'x-ga-measurement_id': 'G-123456',
+      ga_session_id: 1725791334,
       seg: 1,
       page_location: 'https://example.com/home',
       custom_score: 42,
@@ -607,6 +627,10 @@ scenarios:
     }]);
     mock('getRequestQueryParameters', () => ({
       tid: 'G-123456',
+      v: '2',
+      gtm: '45je5280v87012345za200',
+      _s: '3',
+      dma_cps: 'sypham',
       utm_source: 'google',
       utm_medium: 'cpc',
       gcd: '13t3t3t2t5',
@@ -633,6 +657,11 @@ scenarios:
     assertThat(insertedRows[0].source).isEqualTo('google');
     assertThat(insertedRows[0].medium).isEqualTo('cpc');
     assertThat(insertedRows[0].session_engagement).isEqualTo('1');
+    assertThat(insertedRows[0].ga_session_id).isEqualTo('1725791334');
+    assertThat(insertedRows[0].protocol_version).isEqualTo('2');
+    assertThat(insertedRows[0].gtm_version).isEqualTo('45je5280v87012345za200');
+    assertThat(insertedRows[0].request_count).isEqualTo(3);
+    assertThat(insertedRows[0].dma_cps).isEqualTo('sypham');
     assertThat(insertedRows[0].gcd).isEqualTo('13t3t3t2t5');
     assertThat(insertedRows[0].ip_address).isEqualTo('1.2.3.4');
     assertThat(insertedRows[0].measurement_id).isEqualTo('G-123456');

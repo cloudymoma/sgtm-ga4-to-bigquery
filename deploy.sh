@@ -45,7 +45,7 @@ while [ -z "$dataset_id" ] || [[ "$dataset_id" =~ \  ]]; do
 done
 
 echo "~~~~~~~~ Creating BigQuery Dataset ~~~~~~~~~~"
-bq mk --location="$location" -d "$project_id:$dataset_id"
+bq show "$project_id:$dataset_id" >/dev/null 2>&1 || bq mk --location="$location" -d "$project_id:$dataset_id"
 echo "~~~~~~~~ BigQuery Dataset Created ~~~~~~~~~~"
 
 while [ -z "$table_id" ] || [[ "$table_id" =~ \  ]]; do
@@ -60,6 +60,7 @@ done
 echo "~~~~~~~~ Creating BigQuery Table ~~~~~~~~~~"
 bq mk -t \
     --location="$location" \
+    --time_partitioning_field=event_timestamp \
     --time_partitioning_type=DAY \
     --clustering_fields=event_name,ga_session_id \
     --schema="$SCRIPT_DIR/sgtm_ga4_to_bigquery_schema.json" \

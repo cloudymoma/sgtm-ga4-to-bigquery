@@ -190,7 +190,7 @@ The script will:
 The tag captures:
 *   Standard GA4 Event parameters (`event_name`, `event_timestamp`, `ga_session_id`, `ga_session_number`, `session_engagement`, `page_location`, `page_title`, `page_referrer`, `page_encoding`, `language`, `screen_resolution`, etc.)
 *   Traffic & Campaign attribution (`gclid`, `dclid`, `gbraid`, `wbraid`, `gclsrc`, `_gl`, `gad_source`, `source`, `medium`, `campaign`, `term`, `content`, `creative_format`, `marketing_tactic`, `source_platform`, `campaign_id`)
-*   Consent states: Consent Mode v1 (`gcs`), Consent Mode v2 (`gcd`), Digital Markets Act (`dma`), and Non-Personalized Ads (`npa`)
+*   Consent states: Consent Mode v1 (`gcs`), Consent Mode v2 (`gcd`), Digital Markets Act (`dma`, `dma_cps`), and Non-Personalized Ads (`npa`)
 *   Custom event parameters (`event_params` array of key-value records including `string_value`, `int_value`, and `float_value`)
 *   Custom user properties (`user_properties` array of key-value records including `string_value`, `int_value`, and `float_value`)
 *   Ecommerce items array (`items`)
