@@ -129,7 +129,6 @@ if (!data.projectId || !data.datasetId || !data.tableId) {
   log('GA4 to BigQuery: Missing required configuration (projectId, datasetId, or tableId).');
   data.gtmOnFailure();
 } else if (!isRequestMpv2()) {
-  log('GA4 to BigQuery: Request is not a Measurement Protocol v2 (GA4) request.');
   data.gtmOnSuccess();
 } else {
   const rows = extractEventsFromMpv2() || [];
@@ -146,29 +145,24 @@ if (!data.projectId || !data.datasetId || !data.tableId) {
       'skipInvalidRows': false
     };
 
-    const topLevelKeys = [
+    const stringKeys = [
       'measurement_id',
       'gtm_version',
       'client_id',
       'user_id',
       'language',
       'screen_resolution',
-      'request_count',
       'page_location',
       'page_hostname',
       'page_path',
       'page_referrer',
       'page_encoding',
       'ga_session_id',
-      'ga_session_number',
       'session_engagement',
       'page_title',
       'event_name',
       'ir',
-      'value',
-      'engagement_time_msec',
       'currency',
-      'items',
       'gclid',
       'dclid',
       'gbraid',
@@ -198,12 +192,51 @@ if (!data.projectId || !data.datasetId || !data.tableId) {
       'app_installer_id'
     ];
 
+    const intKeys = [
+      'request_count',
+      'ga_session_number',
+      'engagement_time_msec'
+    ];
+
+    const floatKeys = [
+      'value'
+    ];
+
+    const topLevelKeys = stringKeys.concat(intKeys, floatKeys, ['items']);
+
+    // Explicit mapping of known internal MPv2 and UTM keys to BigQuery schema column names
+    const internalKeyMap = {
+      'x-ga-measurement_id': 'measurement_id',
+      'x-ga-gtm_version': 'gtm_version',
+      'x-ga-protocol_version': 'protocol_version',
+      'x-ga-request_count': 'request_count',
+      'x-ga-gcs': 'gcs',
+      'x-ga-gcd': 'gcd',
+      'x-ga-dma': 'dma',
+      'x-ga-dma_cps': 'dma_cps',
+      'x-ga-npa': 'npa',
+      'x-ga-mp2-seg': 'session_engagement',
+      'x-ga-mp2-user_properties': 'user_properties',
+      'seg': 'session_engagement',
+      'tid': 'measurement_id',
+      'utm_source_platform': 'source_platform',
+      'utm_id': 'campaign_id',
+      'utm_source': 'source',
+      'utm_medium': 'medium',
+      'utm_campaign': 'campaign',
+      'utm_term': 'term',
+      'utm_content': 'content',
+      'utm_creative_format': 'creative_format',
+      'utm_marketing_tactic': 'marketing_tactic'
+    };
+
     // Keys on an extracted event that are handled explicitly or internal to
     // the tag, and must never be turned into event_params entries.
     const nonParamKeys = [
       'v',
       'gtm',
       'tft',
+      'em',
       'event_timestamp',
       'user_agent',
       'ip_address',
@@ -245,37 +278,39 @@ if (!data.projectId || !data.datasetId || !data.tableId) {
       const dotIndex = param.indexOf('.');
       if (dotIndex > -1) {
         const prefix = param.substring(0, dotIndex);
-        const keyString = param.substring(dotIndex + 1);
+        if (prefix === 'ep' || prefix === 'epn' || prefix === 'up' || prefix === 'upn') {
+          const keyString = param.substring(dotIndex + 1);
 
-        if (topLevelKeys.indexOf(keyString) === -1) {
-          const value = paramObj[param];
-          const obj = {
-            'key': keyString,
-            'value': {}
-          };
+          if (topLevelKeys.indexOf(keyString) === -1) {
+            const value = paramObj[param];
+            const obj = {
+              'key': keyString,
+              'value': {}
+            };
 
-          if (prefix === 'epn' || prefix === 'upn') {
-            const num = makeNumber(value);
-            const intVal = makeInteger(value);
-            // makeNumber returns NaN (never undefined) for non-numeric input
-            if (num === num) {
-              if (intVal === num) {
-                obj.value.int_value = intVal;
+            if (prefix === 'epn' || prefix === 'upn') {
+              const num = makeNumber(value);
+              const intVal = makeInteger(value);
+              // makeNumber returns NaN (never undefined) for non-numeric input
+              if (num === num) {
+                if (intVal === num) {
+                  obj.value.int_value = intVal;
+                } else {
+                  obj.value.float_value = num;
+                }
               } else {
-                obj.value.float_value = num;
+                obj.value.string_value = makeString(value);
               }
             } else {
+              // ep./up. parameters are strings by MPv2 definition
               obj.value.string_value = makeString(value);
             }
-          } else {
-            // ep./up. parameters are strings by MPv2 definition
-            obj.value.string_value = makeString(value);
-          }
 
-          if (prefix === 'ep' || prefix === 'epn') {
-            customEventParams.push(obj);
-          } else if (prefix === 'up' || prefix === 'upn') {
-            customUserProperties.push(obj);
+            if (prefix === 'ep' || prefix === 'epn') {
+              customEventParams.push(obj);
+            } else {
+              customUserProperties.push(obj);
+            }
           }
         }
       }
@@ -288,11 +323,33 @@ if (!data.projectId || !data.datasetId || !data.tableId) {
       remoteIp = getRemoteAddress();
     }
 
+    const filterMeasurementId = data.measurementId || '*';
+    const itemFloatKeys = ['price', 'quantity', 'item_refund', 'discount'];
+    const itemIntKeys = ['index'];
     const matchedRows = [];
 
     // Process all events in the batch
     for (let r = 0; r < rows.length; r++) {
-      const eventRow = rows[r];
+      const rawRow = rows[r];
+      const eventRow = {};
+
+      // Copy direct keys and map known internal keys without mutating during iteration
+      for (const param in rawRow) {
+        const mappedKey = internalKeyMap[param];
+        if (mappedKey) {
+          if (rawRow[mappedKey] === undefined && eventRow[mappedKey] === undefined) {
+            eventRow[mappedKey] = rawRow[param];
+          }
+        } else if (
+          param.indexOf('x-ga-') !== 0 &&
+          param.indexOf('x-sst-') !== 0 &&
+          param.indexOf('x_ga_') !== 0 &&
+          param.indexOf('mp2_') !== 0 &&
+          param.indexOf('utm_') !== 0
+        ) {
+          eventRow[param] = rawRow[param];
+        }
+      }
 
       // Set timestamp, user agent, IP
       eventRow.event_timestamp = currentTimestamp;
@@ -302,66 +359,87 @@ if (!data.projectId || !data.datasetId || !data.tableId) {
       }
 
       // Populate query parameters if not present on eventRow
-      if (paramObj.gcd && !eventRow.gcd) eventRow.gcd = paramObj.gcd;
-      if (paramObj.gcs && !eventRow.gcs) eventRow.gcs = paramObj.gcs;
-      if (paramObj.gad_source && !eventRow.gad_source) eventRow.gad_source = paramObj.gad_source;
-      if (paramObj.dma && !eventRow.dma) eventRow.dma = paramObj.dma;
-      if (paramObj.dma_cps && !eventRow.dma_cps) eventRow.dma_cps = paramObj.dma_cps;
-      if (paramObj.npa && !eventRow.npa) eventRow.npa = paramObj.npa;
-      if (paramObj.gclid && !eventRow.gclid) eventRow.gclid = paramObj.gclid;
-      if (paramObj.dclid && !eventRow.dclid) eventRow.dclid = paramObj.dclid;
-      if (paramObj.gbraid && !eventRow.gbraid) eventRow.gbraid = paramObj.gbraid;
-      if (paramObj.wbraid && !eventRow.wbraid) eventRow.wbraid = paramObj.wbraid;
-      if (paramObj.gclsrc && !eventRow.gclsrc) eventRow.gclsrc = paramObj.gclsrc;
-      if (paramObj._gl && !eventRow._gl) eventRow._gl = paramObj._gl;
-      if (paramObj.v && !eventRow.protocol_version) eventRow.protocol_version = makeString(paramObj.v);
-      if (paramObj.gtm && !eventRow.gtm_version) eventRow.gtm_version = makeString(paramObj.gtm);
-      if (paramObj._s !== undefined && eventRow.request_count === undefined) eventRow.request_count = makeInteger(paramObj._s);
-      if (paramObj.utm_source_platform && !eventRow.source_platform) eventRow.source_platform = paramObj.utm_source_platform;
-      if (paramObj.utm_id && !eventRow.campaign_id) eventRow.campaign_id = paramObj.utm_id;
-      if (paramObj.utm_source && !eventRow.source) eventRow.source = paramObj.utm_source;
-      if (paramObj.utm_medium && !eventRow.medium) eventRow.medium = paramObj.utm_medium;
-      if (paramObj.utm_campaign && !eventRow.campaign) eventRow.campaign = paramObj.utm_campaign;
-      if (paramObj.utm_term && !eventRow.term) eventRow.term = paramObj.utm_term;
-      if (paramObj.utm_content && !eventRow.content) eventRow.content = paramObj.utm_content;
-      if (paramObj.utm_creative_format && !eventRow.creative_format) eventRow.creative_format = paramObj.utm_creative_format;
-      if (paramObj.utm_marketing_tactic && !eventRow.marketing_tactic) eventRow.marketing_tactic = paramObj.utm_marketing_tactic;
+      if (paramObj.gcd && eventRow.gcd === undefined) eventRow.gcd = paramObj.gcd;
+      if (paramObj.gcs && eventRow.gcs === undefined) eventRow.gcs = paramObj.gcs;
+      if (paramObj.gad_source && eventRow.gad_source === undefined) eventRow.gad_source = paramObj.gad_source;
+      if (paramObj.dma && eventRow.dma === undefined) eventRow.dma = paramObj.dma;
+      if (paramObj.dma_cps && eventRow.dma_cps === undefined) eventRow.dma_cps = paramObj.dma_cps;
+      if (paramObj.npa && eventRow.npa === undefined) eventRow.npa = paramObj.npa;
+      if (paramObj.gclid && eventRow.gclid === undefined) eventRow.gclid = paramObj.gclid;
+      if (paramObj.dclid && eventRow.dclid === undefined) eventRow.dclid = paramObj.dclid;
+      if (paramObj.gbraid && eventRow.gbraid === undefined) eventRow.gbraid = paramObj.gbraid;
+      if (paramObj.wbraid && eventRow.wbraid === undefined) eventRow.wbraid = paramObj.wbraid;
+      if (paramObj.gclsrc && eventRow.gclsrc === undefined) eventRow.gclsrc = paramObj.gclsrc;
+      if (paramObj._gl && eventRow._gl === undefined) eventRow._gl = paramObj._gl;
+      if (paramObj.v && eventRow.protocol_version === undefined) eventRow.protocol_version = paramObj.v;
+      if (paramObj.gtm && eventRow.gtm_version === undefined) eventRow.gtm_version = paramObj.gtm;
+      if (paramObj._s !== undefined && eventRow.request_count === undefined) {
+        const rc = makeInteger(paramObj._s);
+        if (rc === rc) eventRow.request_count = rc;
+      }
+      if (paramObj.utm_source_platform && eventRow.source_platform === undefined) eventRow.source_platform = paramObj.utm_source_platform;
+      if (paramObj.utm_id && eventRow.campaign_id === undefined) eventRow.campaign_id = paramObj.utm_id;
+      if (paramObj.utm_source && eventRow.source === undefined) eventRow.source = paramObj.utm_source;
+      if (paramObj.utm_medium && eventRow.medium === undefined) eventRow.medium = paramObj.utm_medium;
+      if (paramObj.utm_campaign && eventRow.campaign === undefined) eventRow.campaign = paramObj.utm_campaign;
+      if (paramObj.utm_term && eventRow.term === undefined) eventRow.term = paramObj.utm_term;
+      if (paramObj.utm_content && eventRow.content === undefined) eventRow.content = paramObj.utm_content;
+      if (paramObj.utm_creative_format && eventRow.creative_format === undefined) eventRow.creative_format = paramObj.utm_creative_format;
+      if (paramObj.utm_marketing_tactic && eventRow.marketing_tactic === undefined) eventRow.marketing_tactic = paramObj.utm_marketing_tactic;
 
-      // Normalize keys: convert hyphens to underscores and remove known prefixes
-      for (const param in eventRow) {
-        let newParam = '';
-        for (let i = 0; i < param.length; i++) {
-          if (param[i] === '-') {
-            newParam += '_';
-          } else {
-            newParam += param[i];
+      // Resolve measurement ID fallback
+      if (!eventRow.measurement_id && paramObj.tid) {
+        eventRow.measurement_id = paramObj.tid;
+      }
+
+      // Coerce string, integer, and float top-level columns to prevent batch rejection
+      for (let s = 0; s < stringKeys.length; s++) {
+        const sKey = stringKeys[s];
+        if (eventRow[sKey] !== undefined && eventRow[sKey] !== null) {
+          eventRow[sKey] = makeString(eventRow[sKey]);
+        }
+      }
+      for (let n = 0; n < intKeys.length; n++) {
+        const iKey = intKeys[n];
+        if (eventRow[iKey] !== undefined) {
+          const intVal = makeInteger(eventRow[iKey]);
+          eventRow[iKey] = (intVal === intVal) ? intVal : undefined;
+        }
+      }
+      for (let f = 0; f < floatKeys.length; f++) {
+        const fKey = floatKeys[f];
+        if (eventRow[fKey] !== undefined) {
+          const floatVal = makeNumber(eventRow[fKey]);
+          eventRow[fKey] = (floatVal === floatVal) ? floatVal : undefined;
+        }
+      }
+
+      // Coerce items array elements if present
+      if (getType(eventRow.items) === 'array') {
+        const cleanItems = [];
+        for (let idx = 0; idx < eventRow.items.length; idx++) {
+          const rawItem = eventRow.items[idx];
+          if (getType(rawItem) === 'object') {
+            const cleanItem = {};
+            for (const itemKey in rawItem) {
+              if (rawItem[itemKey] !== undefined && rawItem[itemKey] !== null) {
+                if (itemFloatKeys.indexOf(itemKey) > -1) {
+                  const fVal = makeNumber(rawItem[itemKey]);
+                  if (fVal === fVal) cleanItem[itemKey] = fVal;
+                } else if (itemIntKeys.indexOf(itemKey) > -1) {
+                  const iVal = makeInteger(rawItem[itemKey]);
+                  if (iVal === iVal) cleanItem[itemKey] = iVal;
+                } else {
+                  cleanItem[itemKey] = makeString(rawItem[itemKey]);
+                }
+              }
+            }
+            cleanItems.push(cleanItem);
           }
         }
-        newParam = newParam.replace('x_ga_', '');
-        newParam = newParam.replace('mp2_', '');
-        newParam = newParam.replace('utm_', '');
-        eventRow[newParam] = eventRow[param];
-      }
-
-      if (eventRow.session_engagement !== undefined) {
-        eventRow.session_engagement = makeString(eventRow.session_engagement);
-      } else if (eventRow.seg !== undefined) {
-        eventRow.session_engagement = makeString(eventRow.seg);
-      }
-      if (eventRow.ga_session_id !== undefined) {
-        eventRow.ga_session_id = makeString(eventRow.ga_session_id);
-      }
-      if (eventRow.client_id !== undefined) {
-        eventRow.client_id = makeString(eventRow.client_id);
-      }
-      if (eventRow.user_id !== undefined) {
-        eventRow.user_id = makeString(eventRow.user_id);
-      }
-
-      // Resolve measurement ID
-      const eventMeasurementId = eventRow.measurement_id || eventRow['x-ga-measurement_id'] || eventRow.tid || paramObj.tid;
-      if (eventMeasurementId) {
-        eventRow.measurement_id = eventMeasurementId;
+        eventRow.items = cleanItems;
+      } else if (eventRow.items !== undefined) {
+        eventRow.items = undefined;
       }
 
       // Build event_params: batched events carry their own params in the
@@ -372,11 +450,9 @@ if (!data.projectId || !data.datasetId || !data.tableId) {
       for (const key in eventRow) {
         if (key.indexOf('-') === -1 &&
             key.indexOf('.') === -1 &&
-            key.indexOf('x_ga_') !== 0 &&
-            key.indexOf('mp2_') !== 0 &&
-            key.indexOf('utm_') !== 0 &&
             key[0] !== '_' &&
-            topLevelKeys.indexOf(key) === -1 && nonParamKeys.indexOf(key) === -1) {
+            topLevelKeys.indexOf(key) === -1 &&
+            nonParamKeys.indexOf(key) === -1) {
           const paramValue = makeParamValue(eventRow[key]);
           if (paramValue) {
             eventParams.push({ 'key': key, 'value': paramValue });
@@ -413,21 +489,23 @@ if (!data.projectId || !data.datasetId || !data.tableId) {
       eventRow.event_params = eventParams;
       eventRow.user_properties = userProps;
 
-      // Check measurement ID filter
-      const filterMeasurementId = data.measurementId || '*';
+      // Check measurement ID filter and strip any undefined keys
       if (filterMeasurementId === '*' || eventRow.measurement_id === filterMeasurementId) {
-        matchedRows.push(eventRow);
+        const cleanRow = {};
+        for (const k in eventRow) {
+          if (eventRow[k] !== undefined) {
+            cleanRow[k] = eventRow[k];
+          }
+        }
+        matchedRows.push(cleanRow);
       }
     }
 
-    const filterMeasurementId = data.measurementId || '*';
     if (matchedRows.length === 0) {
-      log('GA4 to BigQuery: No events matched the Measurement ID filter (' + filterMeasurementId + ').');
       data.gtmOnSuccess();
     } else {
       BigQuery.insert(connectionInfo, matchedRows, options)
         .then((result) => {
-          log('GA4 to BigQuery: Successfully inserted ' + matchedRows.length + ' event(s).');
           data.gtmOnSuccess();
         }, (error) => {
           log('GA4 to BigQuery: BigQuery insertion failed: ' + JSON.stringify(error));
@@ -435,7 +513,6 @@ if (!data.projectId || !data.datasetId || !data.tableId) {
         });
     }
   } else {
-    log('GA4 to BigQuery: No events found in request.');
     data.gtmOnSuccess();
   }
 }
@@ -560,16 +637,6 @@ ___SERVER_PERMISSIONS___
       "isEditedByUser": true
     },
     "isRequired": true
-  },
-  {
-    "instance": {
-      "key": {
-        "publicId": "read_event_metadata",
-        "versionId": "1"
-      },
-      "param": []
-    },
-    "isRequired": true
   }
 ]
 
@@ -618,12 +685,17 @@ scenarios:
     mock('extractEventsFromMpv2', () => [{
       event_name: 'page_view',
       'x-ga-measurement_id': 'G-123456',
+      'x-ga-dma': true,
+      'x-ga-em': 'tv.1~em.secret',
       ga_session_id: 1725791334,
       seg: 1,
       page_location: 'https://example.com/home',
       custom_score: 42,
-      'ep.title': 'Home',
-      'mp2_temp': 'val'
+      my_utm_flag: 'keep_me',
+      'mp2_temp': 'val',
+      'x-ga-mp2-user_properties': {
+        loyalty_tier: 'platinum'
+      }
     }]);
     mock('getRequestQueryParameters', () => ({
       tid: 'G-123456',
@@ -634,7 +706,9 @@ scenarios:
       utm_source: 'google',
       utm_medium: 'cpc',
       gcd: '13t3t3t2t5',
-      'ep.search_term': 'test'
+      'ep.search_term': 'test',
+      'epn.ratio': '1.5',
+      'up.plan': 'pro'
     }));
     mock('getRequestHeader', (header) => header === 'user-agent' ? 'Mozilla/5.0' : undefined);
     mock('getRemoteAddress', () => '1.2.3.4');
@@ -658,6 +732,7 @@ scenarios:
     assertThat(insertedRows[0].medium).isEqualTo('cpc');
     assertThat(insertedRows[0].session_engagement).isEqualTo('1');
     assertThat(insertedRows[0].ga_session_id).isEqualTo('1725791334');
+    assertThat(insertedRows[0].dma).isEqualTo('true');
     assertThat(insertedRows[0].protocol_version).isEqualTo('2');
     assertThat(insertedRows[0].gtm_version).isEqualTo('45je5280v87012345za200');
     assertThat(insertedRows[0].request_count).isEqualTo(3);
@@ -665,6 +740,116 @@ scenarios:
     assertThat(insertedRows[0].gcd).isEqualTo('13t3t3t2t5');
     assertThat(insertedRows[0].ip_address).isEqualTo('1.2.3.4');
     assertThat(insertedRows[0].measurement_id).isEqualTo('G-123456');
+    assertThat(insertedRows[0].event_params).isEqualTo([
+      { key: 'custom_score', value: { int_value: 42 } },
+      { key: 'my_utm_flag', value: { string_value: 'keep_me' } },
+      { key: 'search_term', value: { string_value: 'test' } },
+      { key: 'ratio', value: { float_value: 1.5 } }
+    ]);
+    assertThat(insertedRows[0].user_properties).isEqualTo([
+      { key: 'loyalty_tier', value: { string_value: 'platinum' } },
+      { key: 'plan', value: { string_value: 'pro' } }
+    ]);
+- name: BigQuery insert rejection calls gtmOnFailure
+  code: |
+    const mockData = {
+      projectId: 'my-project',
+      datasetId: 'analytics',
+      tableId: 'events',
+      measurementId: '*'
+    };
+
+    const Promise = require('Promise');
+
+    mock('isRequestMpv2', () => true);
+    mock('extractEventsFromMpv2', () => [{
+      event_name: 'page_view',
+      measurement_id: 'G-123456'
+    }]);
+    mock('getRequestQueryParameters', () => ({}));
+    mock('getTimestampMillis', () => 1700000000000);
+
+    mock('BigQuery', {
+      insert: (conn, rows, opts) => {
+        return Promise.create((resolve, reject) => {
+          reject([{ errors: [{ reason: 'invalid' }] }]);
+        });
+      }
+    });
+
+    runCode(mockData);
+
+    assertApi('logToConsole').wasCalled();
+    assertApi('gtmOnFailure').wasCalled();
+- name: Batch of events preserves event-level precedence and sanitizes bad numeric values
+  code: |
+    const mockData = {
+      projectId: 'my-project',
+      datasetId: 'analytics',
+      tableId: 'events',
+      measurementId: '*',
+      collectIp: false
+    };
+
+    const Promise = require('Promise');
+
+    mock('isRequestMpv2', () => true);
+    mock('extractEventsFromMpv2', () => [
+      {
+        event_name: 'purchase',
+        tid: 'G-123456',
+        'x-ga-request_count': 7,
+        'x-ga-protocol_version': 2,
+        client_id: 12345,
+        user_id: 987,
+        value: 'free',
+        items: [{ item_id: 101, price: '19.99', quantity: 'bad', index: '1' }]
+      },
+      {
+        event_name: 'scroll',
+        measurement_id: 'G-123456',
+        value: '25.5',
+        items: 'malformed'
+      }
+    ]);
+    mock('getRequestQueryParameters', () => ({
+      tid: 'G-FALLBACK',
+      _s: 'invalid_int',
+      v: '1',
+      utm_source: 'newsletter'
+    }));
+    mock('getRemoteAddress', () => '1.2.3.4');
+    mock('getTimestampMillis', () => 1700000000000);
+
+    let insertedRows = [];
+    mock('BigQuery', {
+      insert: (conn, rows, opts) => {
+        insertedRows = rows;
+        return Promise.create((resolve) => {
+          resolve({ success: true });
+        });
+      }
+    });
+
+    runCode(mockData);
+
+    assertApi('gtmOnSuccess').wasCalled();
+    assertThat(insertedRows.length).isEqualTo(2);
+    assertThat(insertedRows[0].measurement_id).isEqualTo('G-123456');
+    assertThat(insertedRows[0].request_count).isEqualTo(7);
+    assertThat(insertedRows[0].protocol_version).isEqualTo('2');
+    assertThat(insertedRows[0].client_id).isEqualTo('12345');
+    assertThat(insertedRows[0].user_id).isEqualTo('987');
+    assertThat(insertedRows[0].value).isUndefined();
+    assertThat(insertedRows[0].ip_address).isUndefined();
+    assertThat(insertedRows[0].source).isEqualTo('newsletter');
+    assertThat(insertedRows[0].items).isEqualTo([
+      { item_id: '101', price: 19.99, index: 1 }
+    ]);
+    assertThat(insertedRows[1].request_count).isUndefined();
+    assertThat(insertedRows[1].value).isEqualTo(25.5);
+    assertThat(insertedRows[1].items).isUndefined();
+    assertThat(insertedRows[1].source).isEqualTo('newsletter');
 - name: Measurement ID filter drops non-matching events
   code: |
     const mockData = {

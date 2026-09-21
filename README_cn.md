@@ -51,13 +51,13 @@
 
 ### 2. 服务账号权限（Cloud Run → BigQuery）
 
-**若 Cloud Run 与 BigQuery 使用同一个 GCP 项目（最简单）：** 无需任何操作。Cloud Run 使用的默认 Compute Engine 服务账号（`<project-number>-compute@developer.gserviceaccount.com`）默认已具备 **Editor** 角色，开箱即用。
+为 Cloud Run 服务账号授予写入 BigQuery 的权限。即便 Cloud Run 与 BigQuery 位于同一个 GCP 项目中，自 2024 年 5 月起新建的 GCP 组织默认强制启用 `iam.automaticIamGrantsForDefaultServiceAccounts` 组织策略，因此默认 Compute Engine 服务账号（`<project-number>-compute@developer.gserviceaccount.com`）**不再自动获得** Editor 角色。
 
-**若 BigQuery 位于另一个集中式项目中：** 只需执行一次以下授权。修改前 2 行后，将整段复制粘贴到 Cloud Shell 中运行：
+请执行一次以下授权（若 Cloud Run 与 BigQuery 共享同一个项目，将前两行设为相同的项目 ID 即可）：
 
 ```bash
 SGTM_PROJECT_ID="my-sgtm-project"    # <-- 运行 sGTM Cloud Run 服务的项目 ID
-BQ_PROJECT_ID="my-bigquery-project"  # <-- 集中式 BigQuery 项目 ID
+BQ_PROJECT_ID="my-bigquery-project"  # <-- 集中式 BigQuery 项目 ID（可与 SGTM_PROJECT_ID 相同）
 
 PROJECT_NUMBER=$(gcloud projects describe "$SGTM_PROJECT_ID" --format="value(projectNumber)")
 gcloud projects add-iam-policy-binding "$BQ_PROJECT_ID" \
@@ -69,7 +69,7 @@ gcloud projects add-iam-policy-binding "$BQ_PROJECT_ID" \
 ```
 
 > [!NOTE]
-> 如果您的企业启用了严格的最小权限控制，仅需确保 Cloud Run 服务账号拥有以下两个权限：
+> 重复授予服务账号已拥有的角色是安全的无副作用操作。如果您的企业使用自定义服务账号或数据集级别 IAM 权限，请确保该账号拥有：
 > * **BigQuery Data Editor (BigQuery 数据编辑者)** (`roles/bigquery.dataEditor`)：在目标数据集（或 BigQuery 项目）上。
 > * **BigQuery Job User (BigQuery 作业用户)** (`roles/bigquery.jobUser`)：在 BigQuery 项目上。
 
@@ -122,7 +122,7 @@ gcloud run deploy "$SERVICE_NAME" \
 3. 点击 **保存 (Save)**。
 
 
-### 步骤 3：创建 BigQuery 数据集与数据表
+### 步骤 3：创建或升级 BigQuery 数据集与数据表
 
 在同一个 **Google Cloud Shell** 终端中，运行自动化部署脚本：
 
@@ -135,7 +135,12 @@ rm -rf sgtm-ga4-to-bigquery && git clone https://github.com/cloudymoma/sgtm-ga4-
 2. 在该项目中启用 BigQuery API (`bigquery.googleapis.com`)。
 3. 提示选择 **BigQuery 区域/位置 (Location/Region)**（例如 `US`、`EU`、`asia-northeast1`，默认 `US`）。
 4. 提示输入 **数据集 ID (Dataset ID)**（例如 `analytics_site1`）与 **数据表 ID (Table ID)**（例如 `events`）。
-5. 自动创建支持按天分区（Partitioning）并在 `event_name` 和 `ga_session_id` 上聚簇（Clustering）的数据表。
+5. 自动创建按 `event_timestamp` 按天分区（Partitioning）并在 `event_name` 和 `ga_session_id` 上聚簇（Clustering）的数据表，并应用最新的表结构 Schema (`sgtm_ga4_to_bigquery_schema.json`)。
+
+> [!IMPORTANT]
+> **升级现有部署环境**：
+> * 由于 `BigQuery.insert` 启用了 `ignoreUnknownValues: true`，若未同步更新现有数据表的 Schema，模板新增的字段（如 `dma_cps`）会被 BigQuery 静默忽略。每当您升级 `template.tpl` 时，请重新运行一次 `bash deploy.sh`（或执行 `bq update --schema sgtm_ga4_to_bigquery_schema.json PROJECT_ID:DATASET_ID.TABLE_ID`），以无损方式为现有表添加新增的可空列。
+> * 在提交 `fe3e9ec` 之前创建的数据表采用摄入时间分区（`_PARTITIONTIME`），而新创建的数据表按 `event_timestamp` 列分区。BigQuery 不支持就地修改现有表的分区方式，因此旧表查询请使用 `_PARTITIONTIME` 过滤分区，新表请使用 `event_timestamp`。
 
 > [!TIP]
 > * 当脚本询问 **GCP 项目 ID** 时，请输入您的**集中式 BigQuery 项目** ID——它可以与步骤 2 中部署 Cloud Run 的项目相同，也可以是另一个项目（若为不同项目，请先完成前置条件中的一次性授权）。
@@ -170,6 +175,25 @@ rm -rf sgtm-ga4-to-bigquery && git clone https://github.com/cloudymoma/sgtm-ga4-
 4. **发布容器**：
 	* 保存该代码 (Tag)。
 	* 点击右上角的 **提交 (Submit)** 并 **发布 (Publish)** 容器版本。
+
+
+---
+
+
+## 可靠性与监控告警 (Reliability & Monitoring)
+
+* **至多一次投递 (At-Most-Once Delivery)**：服务端 GTM 不会自动重试失败的 `BigQuery.insert` 请求。一旦某次插入被 BigQuery 拒绝，该请求中的事件将被丢弃，且模板会向 Cloud Logging 输出一条错误日志：
+  `GA4 to BigQuery: BigQuery insertion failed: ...`
+* **推荐配置告警**：在 Google Cloud Monitoring 中针对运行 sGTM 的 Cloud Run 服务创建**基于日志的指标 (Log-based Metric)** 并配置告警策略，日志过滤条件如下：
+  ```text
+  resource.type="cloud_run_revision"
+  textPayload:"GA4 to BigQuery: BigQuery insertion failed"
+  ```
+* **常见拒绝原因 (`reason`)**：当 `BigQuery.insert` 失败时，错误日志中包含行级或请求级错误详情（`[{"errors": [{"reason": "...", "message": "..."}]}]`）：
+  * `accessDenied`：Cloud Run 服务账号缺少目标数据集/项目上的 `roles/bigquery.dataEditor` 权限。
+  * `notFound`：配置的 `projectId`、`datasetId` 或 `tableId` 不存在。
+  * `invalid`：Schema 类型不匹配（例如手动修改了 BigQuery 表列类型导致不兼容）。
+  * `stopped`：由于同一批次请求中的另一行数据无效（当 `skipInvalidRows` 为 `false` 时），该行未被尝试插入。
 
 
 ---

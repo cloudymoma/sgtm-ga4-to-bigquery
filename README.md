@@ -51,13 +51,13 @@ To deploy Cloud Run and create BigQuery resources, your Google account needs:
 
 ### 2. Service Account Permissions (Cloud Run → BigQuery)
 
-**If Cloud Run and BigQuery share the same GCP project (simplest):** nothing to do. The default Compute Engine service account (`<project-number>-compute@developer.gserviceaccount.com`) used by Cloud Run already has the **Editor** role, so it can write to BigQuery out of the box.
+Grant the Cloud Run service account permission to write to BigQuery. Even when Cloud Run and BigQuery share the same GCP project, organizations created since May 2024 enforce `iam.automaticIamGrantsForDefaultServiceAccounts` by default, so the default Compute Engine service account (`<project-number>-compute@developer.gserviceaccount.com`) does **not** automatically receive the Editor role.
 
-**If BigQuery lives in a separate centralized project:** run this once. Edit the first 2 lines, then copy & paste the whole block into Cloud Shell:
+Run this once (if Cloud Run and BigQuery share a single project, set both variables to the same project ID):
 
 ```bash
 SGTM_PROJECT_ID="my-sgtm-project"    # <-- the project running your sGTM Cloud Run services
-BQ_PROJECT_ID="my-bigquery-project"  # <-- the centralized BigQuery project
+BQ_PROJECT_ID="my-bigquery-project"  # <-- the centralized BigQuery project (can equal SGTM_PROJECT_ID)
 
 PROJECT_NUMBER=$(gcloud projects describe "$SGTM_PROJECT_ID" --format="value(projectNumber)")
 gcloud projects add-iam-policy-binding "$BQ_PROJECT_ID" \
@@ -69,8 +69,8 @@ gcloud projects add-iam-policy-binding "$BQ_PROJECT_ID" \
 ```
 
 > [!NOTE]
-> If your organization enforces strict least-privilege IAM, simply ensure the Cloud Run service account has:
-> * **BigQuery Data Editor** (`roles/bigquery.dataEditor`) on the dataset (or the BigQuery project).
+> Granting a role the account already holds is a safe no-op. If your organization uses a custom service account or dataset-level IAM, ensure it holds:
+> * **BigQuery Data Editor** (`roles/bigquery.dataEditor`) on the target dataset (or the BigQuery project).
 > * **BigQuery Job User** (`roles/bigquery.jobUser`) on the BigQuery project.
 
 
@@ -122,7 +122,7 @@ Once the command finishes, Cloud Run will output your **Service URL** (e.g., `ht
 3. Click **Save**.
 
 
-### Step 3: Create the BigQuery Dataset & Table
+### Step 3: Create or Upgrade the BigQuery Dataset & Table
 
 In the same **Google Cloud Shell**, run the automated setup script:
 
@@ -135,7 +135,12 @@ The script will:
 2. Enable the BigQuery API (`bigquery.googleapis.com`) in that project.
 3. Prompt for your **BigQuery Location/Region** (e.g. `US`, `EU`, `asia-northeast1`, default: `US`).
 4. Prompt for your **Dataset ID** (e.g. `analytics_site1`) and **Table ID** (e.g. `events`).
-5. Create the dataset and table with daily partitioning and clustering on `event_name` and `ga_session_id`.
+5. Create the dataset and table (partitioned daily on `event_timestamp` and clustered on `event_name` and `ga_session_id`), and apply the latest schema (`sgtm_ga4_to_bigquery_schema.json`).
+
+> [!IMPORTANT]
+> **Upgrading an Existing Deployment**:
+> * Because `BigQuery.insert` runs with `ignoreUnknownValues: true`, newly added columns (such as `dma_cps`) will be silently ignored by BigQuery unless your existing table's schema is updated. Whenever you update `template.tpl`, re-run `bash deploy.sh` (or run `bq update --schema sgtm_ga4_to_bigquery_schema.json PROJECT_ID:DATASET_ID.TABLE_ID`) to add new nullable columns in place.
+> * Tables created prior to commit `fe3e9ec` use ingestion-time partitioning (`_PARTITIONTIME`), whereas newly created tables partition on `event_timestamp`. BigQuery does not allow changing partitioning on an existing table in place, so filter on `_PARTITIONTIME` for older tables and `event_timestamp` for newer tables.
 
 > [!TIP]
 > * When asked for the **GCP Project ID**, enter your **centralized BigQuery project** ID — it can be the same project you deployed Cloud Run into in Step 2, or a different one (see [Prerequisites](#prerequisites--gcp-permissions) for the one-time permission setup in that case).
@@ -170,6 +175,25 @@ The script will:
 4. **Publish**:
 	* Save the tag.
 	* Click **Submit** in the upper-right corner and **Publish** the container version.
+
+
+---
+
+
+## Reliability & Monitoring
+
+* **At-Most-Once Delivery**: Server-side Tag Manager does not automatically retry failed `BigQuery.insert` calls. If BigQuery rejects an insert, the events in that request are dropped and the tag logs an error line to Cloud Logging:
+  `GA4 to BigQuery: BigQuery insertion failed: ...`
+* **Recommended Alerting**: Create a **Log-based Metric** and **Alerting Policy** in Google Cloud Monitoring on your sGTM Cloud Run service with the log filter:
+  ```text
+  resource.type="cloud_run_revision"
+  textPayload:"GA4 to BigQuery: BigQuery insertion failed"
+  ```
+* **Common Rejection Reasons**: When `BigQuery.insert` rejects, the logged error payload contains per-row or request-level error objects (`[{"errors": [{"reason": "...", "message": "..."}]}]`):
+  * `accessDenied`: The Cloud Run service account is missing `roles/bigquery.dataEditor` on the dataset/project.
+  * `notFound`: The configured `projectId`, `datasetId`, or `tableId` does not exist.
+  * `invalid`: Schema mismatch (for example, a column was changed to a non-matching type in BigQuery).
+  * `stopped`: This row was not inserted because another row in the same batch request was invalid (when `skipInvalidRows` is `false`).
 
 
 ---
