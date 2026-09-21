@@ -15,6 +15,8 @@
 homepage: "https://github.com/cloudymoma/sgtm-ga4-to-bigquery"
 documentation: "https://github.com/cloudymoma/sgtm-ga4-to-bigquery/blob/main/README.md"
 versions:
+  - sha: b152355ad5255e0b8181065da781959297aace08
+    changeNotes: Harden type coercion and internal key mapping, remove per-hit success logs, and improve deployment idempotency.
   - sha: 0b7683c480f54a0c1127c1cdd26e5bbf60ff8dd9
     changeNotes: Modernize template with batch event support, Consent Mode v2, Google Ads attribution, and async promises.
   - sha: 531c4dee23f14ee6b4e8dc48bfca2a75104b4340
