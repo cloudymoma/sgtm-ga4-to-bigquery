@@ -15,6 +15,8 @@
 homepage: "https://github.com/cloudymoma/sgtm-ga4-to-bigquery"
 documentation: "https://github.com/cloudymoma/sgtm-ga4-to-bigquery/blob/main/README.md"
 versions:
+  - sha: 5b124ae6059008a4484295f1bbb45e983e97dfb3
+    changeNotes: Migrate tag to sGTM Event Data API (getAllEventData) with Transformations compatibility, fix batch duplication and numeric coercion bugs, optimize single-pass O(1) mapping, sanitize error logs, and harden deploy script and Cloud Run docs.
   - sha: b152355ad5255e0b8181065da781959297aace08
     changeNotes: Harden type coercion and internal key mapping, remove per-hit success logs, and improve deployment idempotency.
   - sha: 0b7683c480f54a0c1127c1cdd26e5bbf60ff8dd9
