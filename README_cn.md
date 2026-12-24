@@ -63,15 +63,11 @@ PROJECT_NUMBER=$(gcloud projects describe "$SGTM_PROJECT_ID" --format="value(pro
 gcloud projects add-iam-policy-binding "$BQ_PROJECT_ID" \
   --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
   --role="roles/bigquery.dataEditor"
-gcloud projects add-iam-policy-binding "$BQ_PROJECT_ID" \
-  --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
-  --role="roles/bigquery.jobUser"
 ```
 
 > [!NOTE]
-> 重复授予服务账号已拥有的角色是安全的无副作用操作。如果您的企业使用自定义服务账号或数据集级别 IAM 权限，请确保该账号拥有：
-> * **BigQuery Data Editor (BigQuery 数据编辑者)** (`roles/bigquery.dataEditor`)：在目标数据集（或 BigQuery 项目）上。
-> * **BigQuery Job User (BigQuery 作业用户)** (`roles/bigquery.jobUser`)：在 BigQuery 项目上。
+> * `BigQuery.insert()` 调用的是 BigQuery Streaming Insert API（`tabledata.insertAll`），仅需 **BigQuery Data Editor (BigQuery 数据编辑者)** (`roles/bigquery.dataEditor`) 角色，无需 `roles/bigquery.jobUser`。重复授予已有角色是安全的无副作用操作。
+> * **生产环境最小权限建议**：在多容器共享集中式 BigQuery 项目的场景下，建议为每个 Cloud Run 服务分配独立的自定义服务账号，并在对应**数据集 (Dataset)** 级别授予 `roles/bigquery.dataEditor`，避免单个容器越权访问其他站点数据集。
 
 
 ---
@@ -91,30 +87,55 @@ gcloud projects add-iam-policy-binding "$BQ_PROJECT_ID" \
 
 在您的 GCP 控制台中打开 **Google Cloud Shell**（点击控制台右上角的 `>_` 终端图标）。
 
-修改下方前 3 行后，将整段复制粘贴运行即可完成部署：
+遵循 Google 官方 sGTM Cloud Run 手动部署规范，需要分别部署 **预览服务器 (Preview Server)**（严格限制 `--max-instances=1` 以保障 GTM Preview 调试模式正常工作）和 **代码植入服务器 (Tagging Server)**（启用 `--no-cpu-throttling`、`--timeout=60`、`--update-env-vars`，并通过 `PREVIEW_SERVER_URL` 关联预览服务器）。
+
+修改下方前 4 行后，将整段复制粘贴运行即可完成部署：
 
 ```bash
 PROJECT_ID="my-sgtm-project"     # <-- 您的 GCP 项目 ID（集中承载所有 sGTM 服务器）
 SERVICE_NAME="gtm-server-site1"  # <-- 为当前这个 GTM 容器取一个唯一的服务名称
+REGION="us-central1"             # <-- 选择离用户最近的 Cloud Run 区域（如 europe-west1、asia-northeast1）
 CONTAINER_CONFIG="aWQ9..."       # <-- 步骤 1 中复制的容器配置字符串
 
 gcloud config set project "$PROJECT_ID"
-gcloud run deploy "$SERVICE_NAME" \
+
+# 1. 部署预览服务器（Preview Server 必须严格保持 --max-instances=1）
+gcloud run deploy "${SERVICE_NAME}-preview" \
   --image="gcr.io/cloud-tagging-10302018/gtm-cloud-image:stable" \
-  --region=us-central1 \
-  --set-env-vars="CONTAINER_CONFIG=$CONTAINER_CONFIG" \
+  --region="$REGION" \
+  --update-env-vars="RUN_AS_PREVIEW_SERVER=true,CONTAINER_CONFIG=$CONTAINER_CONFIG" \
   --cpu=1 \
   --memory=512Mi \
-  --min-instances=1 \
+  --min-instances=0 \
+  --max-instances=1 \
+  --timeout=60 \
+  --no-cpu-throttling \
+  --allow-unauthenticated
+
+PREVIEW_URL=$(gcloud run services describe "${SERVICE_NAME}-preview" \
+  --region="$REGION" --format="value(status.url)")
+
+# 2. 部署生产代码植入服务器（生产高可用建议 --min-instances=2；测试/低流量可设为 1）
+gcloud run deploy "$SERVICE_NAME" \
+  --image="gcr.io/cloud-tagging-10302018/gtm-cloud-image:stable" \
+  --region="$REGION" \
+  --update-env-vars="PREVIEW_SERVER_URL=$PREVIEW_URL,CONTAINER_CONFIG=$CONTAINER_CONFIG" \
+  --cpu=1 \
+  --memory=512Mi \
+  --min-instances=2 \
   --max-instances=10 \
+  --timeout=60 \
+  --no-cpu-throttling \
   --allow-unauthenticated
 ```
 
 > [!TIP]
 > * **有多个 GTM 容器？** 换一个 `SERVICE_NAME`，填入对应容器自己的 `CONTAINER_CONFIG`，再运行一遍同样的命令块即可。所有服务都并存于同一个 GCP 项目中。
-> * 可根据需要修改 `--region=us-central1`（例如 `europe-west1`、`asia-northeast1` 等）。
+> * **健康检查验证**：访问 `https://<您的 Tagging Service URL>/healthy`（或使用 `curl`），正常应返回 `200 OK`（内容为 `ok`）。
+> * **定期升级 sGTM 镜像**：定期重新运行上述 `gcloud run deploy` 命令即可拉取最新的 `gcr.io/cloud-tagging-10302018/gtm-cloud-image:stable` 安全与运行时更新（`--update-env-vars` 会保留已有环境变量）。单实例请勿配置超过 `1` vCPU（sGTM 为单进程 Node.js，多核会影响自动扩缩容）。
+> * **自定义域名与日志成本优化**：生产环境建议将服务绑定至一方子域名或同源路径（如 `example.com/analytics`）以保障一方 Cookie 有效性。月请求量超过 100 万的高流量容器，建议在 Cloud Logging 中配置排除过滤规则 `NOT LOG_ID("run.googleapis.com/requests")` 以避免高额请求日志费用。
 
-部署完成后，Cloud Run 终端将输出分配给该服务的 **Service URL**（例如 `https://gtm-server-xxxxxx-uc.a.run.app`）。
+部署完成后，Cloud Run 终端将输出分配给 Tagging Server 的 **Service URL**（例如 `https://gtm-server-xxxxxx-uc.a.run.app`）。
 
 **将该 URL 绑定回 GTM**：
 1. 回到 Google Tag Manager 控制台，进入 **管理 (Admin)** → **容器设置 (Container Settings)**。
@@ -135,11 +156,11 @@ rm -rf sgtm-ga4-to-bigquery && git clone https://github.com/cloudymoma/sgtm-ga4-
 2. 在该项目中启用 BigQuery API (`bigquery.googleapis.com`)。
 3. 提示选择 **BigQuery 区域/位置 (Location/Region)**（例如 `US`、`EU`、`asia-northeast1`，默认 `US`）。
 4. 提示输入 **数据集 ID (Dataset ID)**（例如 `analytics_site1`）与 **数据表 ID (Table ID)**（例如 `events`）。
-5. 自动创建按 `event_timestamp` 按天分区（Partitioning）并在 `event_name` 和 `ga_session_id` 上聚簇（Clustering）的数据表，并应用最新的表结构 Schema (`sgtm_ga4_to_bigquery_schema.json`)。
+5. 自动创建按 `event_timestamp` 按天分区（Partitioning）并在 `event_name`、`measurement_id`、`ga_session_id` 和 `client_id` 上聚簇（Clustering）的数据表（可选启用 `--require_partition_filter`），或对已存在数据表无损追加缺失的可空列。
 
 > [!IMPORTANT]
 > **升级现有部署环境**：
-> * 由于 `BigQuery.insert` 启用了 `ignoreUnknownValues: true`，若未同步更新现有数据表的 Schema，模板新增的字段（如 `dma_cps`）会被 BigQuery 静默忽略。每当您升级 `template.tpl` 时，请重新运行一次 `bash deploy.sh`（或执行 `bq update --schema sgtm_ga4_to_bigquery_schema.json PROJECT_ID:DATASET_ID.TABLE_ID`），以无损方式为现有表添加新增的可空列。
+> * 由于 `BigQuery.insert` 启用了 `ignoreUnknownValues: true`，若未同步更新现有数据表的 Schema，模板新增的字段（如 `dma_cps`）会被 BigQuery 静默忽略。由于 BigQuery 不允许直接通过 `bq update --schema` 在 Schema 数组中间位置插入新列（会报 `Precondition Failed`），每当您升级 `template.tpl` 时，请直接重新运行 `bash deploy.sh`——脚本会自动拉取实时表 Schema，将缺失的可空列安全追加至顶层与 `RECORD` 数组末尾（完整保留原有列顺序与自定义列）。
 > * 在提交 `fe3e9ec` 之前创建的数据表采用摄入时间分区（`_PARTITIONTIME`），而新创建的数据表按 `event_timestamp` 列分区。BigQuery 不支持就地修改现有表的分区方式，因此旧表查询请使用 `_PARTITIONTIME` 过滤分区，新表请使用 `event_timestamp`。
 
 > [!TIP]
@@ -169,7 +190,7 @@ rm -rf sgtm-ga4-to-bigquery && git clone https://github.com/cloudymoma/sgtm-ga4-
 
 3. **设置触发条件 (Trigger)**：
 	* 点击 **触发条件 (Triggering)**。
-	* 选择或新建一个 **自定义 (Custom)** 触发器，触发条件设置为 **所有事件 (All Events)**（或根据特定客户端/事件名称进行过滤）。
+	* 选择或新建一个 **自定义 (Custom)** 触发器，推荐设置为 **部分事件 (Some Events)**：`Client Name` **等于** `GA4`（仅写入 GA4 事件）；若希望将所有产出 Common Event Data 的客户端事件一并写入，可设为 **所有事件 (All Events)**。
 	* 命名并保存触发器。
 
 4. **发布容器**：
@@ -184,16 +205,17 @@ rm -rf sgtm-ga4-to-bigquery && git clone https://github.com/cloudymoma/sgtm-ga4-
 
 * **至多一次投递 (At-Most-Once Delivery)**：服务端 GTM 不会自动重试失败的 `BigQuery.insert` 请求。一旦某次插入被 BigQuery 拒绝，该请求中的事件将被丢弃，且模板会向 Cloud Logging 输出一条错误日志：
   `GA4 to BigQuery: BigQuery insertion failed: ...`
-* **推荐配置告警**：在 Google Cloud Monitoring 中针对运行 sGTM 的 Cloud Run 服务创建**基于日志的指标 (Log-based Metric)** 并配置告警策略，日志过滤条件如下：
+* **推荐配置告警**：在 Google Cloud Monitoring 中针对运行 sGTM 的 Cloud Run 服务创建**基于日志的指标 (Log-based Metric)** 并配置告警策略（`logToConsole` 输出至 `stdout`）：
   ```text
   resource.type="cloud_run_revision"
+  logName=~"stdout"
   textPayload:"GA4 to BigQuery: BigQuery insertion failed"
   ```
-* **常见拒绝原因 (`reason`)**：当 `BigQuery.insert` 失败时，错误日志中包含行级或请求级错误详情（`[{"errors": [{"reason": "...", "message": "..."}]}]`）：
+* **常见拒绝原因 (`reason`)**：为避免用户 PII（`ip_address`、`user_id`、`client_id`）泄露至 Cloud Logging，模板仅记录脱敏后的错误原因数组（例如 `["invalid"]`）。在 sGTM `BigQuery.insert` API 中，请求级错误返回 `[{"reason": "..."}]`，行级错误返回 `[{"errors": [{"reason": "..."}], "row": {...}}]`（不暴露 `message` 字段）：
   * `accessDenied`：Cloud Run 服务账号缺少目标数据集/项目上的 `roles/bigquery.dataEditor` 权限。
   * `notFound`：配置的 `projectId`、`datasetId` 或 `tableId` 不存在。
   * `invalid`：Schema 类型不匹配（例如手动修改了 BigQuery 表列类型导致不兼容）。
-  * `stopped`：由于同一批次请求中的另一行数据无效（当 `skipInvalidRows` 为 `false` 时），该行未被尝试插入。
+  * `stopped`：由于同一请求中的另一行数据无效（当 `skipInvalidRows` 为 `false` 时），该行未被尝试插入。
 
 
 ---
@@ -204,7 +226,7 @@ rm -rf sgtm-ga4-to-bigquery && git clone https://github.com/cloudymoma/sgtm-ga4-
 *   **Measurement ID（衡量 ID）**
     *   输入需要写入 BigQuery 的数据流衡量 ID（例如 `G-XXXXXXXXXX`），或者输入 `*` 匹配所有衡量 ID。默认值为 `*`。
 *   **Write IP Address（写入 IP 地址）**
-    *   勾选该选项（或传入解析为 `true`/`false` 的变量），使用 `getRemoteAddress()` API 将请求的来源 IP 地址记录到 BigQuery 中。
+    *   勾选该选项（或传入解析为 `true`/`false` 的变量），从 Event Data 中读取 `ip_override` 字段（由 GA4 Client 自动填充，并完整兼容 GTM Transformations 中的 IP 脱敏/匿名化规则）记录到 BigQuery 中。
 *   **BigQuery Settings（BigQuery 设置）**
     *   在对应输入框中分别填入 Google Cloud 项目 ID (Project ID)、BigQuery 数据集 ID (Dataset ID) 以及 BigQuery 数据表 ID (Table ID)。
 
@@ -245,26 +267,37 @@ rm -rf sgtm-ga4-to-bigquery && git clone https://github.com/cloudymoma/sgtm-ga4-
 
 ```javascript
 // 示例：在自定义 sGTM 代码模板内部使用 REST API 进行实时数据富化。
-// （eventRow、connectionInfo、options 与 data 均来自模板中已有的上下文代码。）
+// （cleanRow、connectionInfo、options 与 data 均来自模板中已有的上下文代码。）
 const sendHttpRequest = require('sendHttpRequest');
 const encodeUriComponent = require('encodeUriComponent');
+const makeString = require('makeString');
 const JSON = require('JSON');
 const BigQuery = require('BigQuery');
 
-const apiUrl = 'https://api.example.com/crm/user?id=' + encodeUriComponent(eventRow.user_id);
-
-sendHttpRequest(apiUrl, { method: 'GET', timeout: 1500 })
-  .then((response) => {
-    if (response.statusCode === 200) {
-      const crmData = JSON.parse(response.body);
-      eventRow.user_properties.push({
-        key: 'vip_tier',
-        value: { string_value: crmData.vip_tier }
-      });
-    }
-    return BigQuery.insert(connectionInfo, [eventRow], options);
-  })
+const insertEvent = () => BigQuery.insert(connectionInfo, [cleanRow], options)
   .then(() => data.gtmOnSuccess(), () => data.gtmOnFailure());
+
+if (!cleanRow.user_id) {
+  insertEvent();
+} else {
+  const apiUrl = 'https://api.example.com/crm/user?id=' + encodeUriComponent(cleanRow.user_id);
+
+  sendHttpRequest(apiUrl, { method: 'GET', timeout: 1500 })
+    .then((response) => {
+      if (response && response.statusCode === 200) {
+        const crmData = JSON.parse(response.body);
+        if (crmData && crmData.vip_tier !== undefined && crmData.vip_tier !== null) {
+          cleanRow.user_properties.push({
+            key: 'vip_tier',
+            value: { string_value: makeString(crmData.vip_tier) }
+          });
+        }
+      }
+    }, () => {
+      // 忽略富化请求超时或网络异常，降级写入原始 GA4 事件避免数据丢失
+    })
+    .then(insertEvent);
+}
 ```
 
 ---

@@ -13,7 +13,7 @@ ___INFO___
   "id": "cvt_temp_public_id",
   "version": 1,
   "securityGroups": [],
-  "categories": ["ANALYTICS"],
+  "categories": ["ANALYTICS", "DATA_WAREHOUSING"],
   "displayName": "GA4 to BigQuery",
   "brand": {
     "id": "brand_dummy",
@@ -117,405 +117,454 @@ const makeNumber = require('makeNumber');
 const makeInteger = require('makeInteger');
 const makeString = require('makeString');
 const getType = require('getType');
-const isRequestMpv2 = require('isRequestMpv2');
-const getRemoteAddress = require('getRemoteAddress');
-const getRequestHeader = require('getRequestHeader');
-const extractEventsFromMpv2 = require('extractEventsFromMpv2');
-const getRequestQueryParameters = require('getRequestQueryParameters');
+const getAllEventData = require('getAllEventData');
+const parseUrl = require('parseUrl');
+const queryPermission = require('queryPermission');
 const getTimestampMillis = require('getTimestampMillis');
 
-// Validate required BigQuery configuration
-if (!data.projectId || !data.datasetId || !data.tableId) {
+// Validate and sanitize required BigQuery configuration
+const projectId = data.projectId ? makeString(data.projectId).trim() : '';
+const datasetId = data.datasetId ? makeString(data.datasetId).trim() : '';
+const tableId = data.tableId ? makeString(data.tableId).trim() : '';
+
+if (!projectId || !datasetId || !tableId) {
   log('GA4 to BigQuery: Missing required configuration (projectId, datasetId, or tableId).');
   data.gtmOnFailure();
-} else if (!isRequestMpv2()) {
+  return;
+}
+
+// Read the single current event emitted by the Client (after GTM Transformations)
+const rawEvent = getAllEventData();
+if (!rawEvent || getType(rawEvent) !== 'object') {
   data.gtmOnSuccess();
-} else {
-  const rows = extractEventsFromMpv2() || [];
+  return;
+}
 
-  if (rows.length > 0) {
-    const connectionInfo = {
-      'projectId': data.projectId,
-      'datasetId': data.datasetId,
-      'tableId': data.tableId
-    };
+const MAX_SAFE_INT = 9007199254740991;
 
-    const options = {
-      'ignoreUnknownValues': true,
-      'skipInvalidRows': false
-    };
+// Finite number check compatible with Sandboxed JS (no global isFinite/isNaN):
+// (n - n === 0) is true iff n is a finite number (false for NaN and ±Infinity).
+const toScalarString = (val) => {
+  const t = getType(val);
+  if (t === 'string') return val;
+  if (t === 'number') return (val - val === 0) ? makeString(val) : undefined;
+  if (t === 'boolean') return makeString(val);
+  return undefined;
+};
 
-    const stringKeys = [
-      'measurement_id',
-      'gtm_version',
-      'client_id',
-      'user_id',
-      'language',
-      'screen_resolution',
-      'page_location',
-      'page_hostname',
-      'page_path',
-      'page_referrer',
-      'page_encoding',
-      'ga_session_id',
-      'session_engagement',
-      'page_title',
-      'event_name',
-      'ir',
-      'currency',
-      'gclid',
-      'dclid',
-      'gbraid',
-      'wbraid',
-      'gclsrc',
-      '_gl',
-      'protocol_version',
-      'gcs',
-      'gcd',
-      'dma',
-      'dma_cps',
-      'npa',
-      'gad_source',
-      'source_platform',
-      'campaign_id',
-      'source',
-      'medium',
-      'campaign',
-      'term',
-      'content',
-      'creative_format',
-      'marketing_tactic',
-      'firebase_app_id',
-      'app_instance_id',
-      'app_version',
-      'app_name',
-      'app_installer_id'
-    ];
+const toFiniteNumber = (val) => {
+  const t = getType(val);
+  if (t === 'number') {
+    return (val - val === 0) ? val : undefined;
+  }
+  if (t === 'string') {
+    const trimmed = val.trim();
+    if (trimmed === '') return undefined;
+    const num = makeNumber(trimmed);
+    return (num - num === 0) ? num : undefined;
+  }
+  return undefined;
+};
 
-    const intKeys = [
-      'request_count',
-      'ga_session_number',
-      'engagement_time_msec'
-    ];
+const toSafeInteger = (val) => {
+  const num = toFiniteNumber(val);
+  if (num === undefined || num > MAX_SAFE_INT || num < -MAX_SAFE_INT) {
+    return undefined;
+  }
+  return makeInteger(num);
+};
 
-    const floatKeys = [
-      'value'
-    ];
+// Short-circuit measurement ID filtering before any field coercion or allocation
+const filterMeasurementId = data.measurementId ? makeString(data.measurementId).trim() : '*';
+const rawMeasurementId = rawEvent.measurement_id !== undefined
+  ? rawEvent.measurement_id
+  : (rawEvent['x-ga-measurement_id'] !== undefined
+    ? rawEvent['x-ga-measurement_id']
+    : rawEvent.tid);
+const resolvedMeasurementId = toScalarString(rawMeasurementId);
 
-    const topLevelKeys = stringKeys.concat(intKeys, floatKeys, ['items']);
+if (filterMeasurementId !== '*' && resolvedMeasurementId !== filterMeasurementId) {
+  data.gtmOnSuccess();
+  return;
+}
 
-    // Explicit mapping of known internal MPv2 and UTM keys to BigQuery schema column names
-    const internalKeyMap = {
-      'x-ga-measurement_id': 'measurement_id',
-      'x-ga-gtm_version': 'gtm_version',
-      'x-ga-protocol_version': 'protocol_version',
-      'x-ga-request_count': 'request_count',
-      'x-ga-gcs': 'gcs',
-      'x-ga-gcd': 'gcd',
-      'x-ga-dma': 'dma',
-      'x-ga-dma_cps': 'dma_cps',
-      'x-ga-npa': 'npa',
-      'x-ga-mp2-seg': 'session_engagement',
-      'x-ga-mp2-user_properties': 'user_properties',
-      'seg': 'session_engagement',
-      'tid': 'measurement_id',
-      'utm_source_platform': 'source_platform',
-      'utm_id': 'campaign_id',
-      'utm_source': 'source',
-      'utm_medium': 'medium',
-      'utm_campaign': 'campaign',
-      'utm_term': 'term',
-      'utm_content': 'content',
-      'utm_creative_format': 'creative_format',
-      'utm_marketing_tactic': 'marketing_tactic'
-    };
+const connectionInfo = {
+  'projectId': projectId,
+  'datasetId': datasetId,
+  'tableId': tableId
+};
 
-    // Keys on an extracted event that are handled explicitly or internal to
-    // the tag, and must never be turned into event_params entries.
-    const nonParamKeys = [
-      'v',
-      'gtm',
-      'tft',
-      'em',
-      'event_timestamp',
-      'user_agent',
-      'ip_address',
-      'ip_override',
-      'event_params',
-      'user_properties',
-      'seg',
-      'tid',
-      'richsstsse',
-      'client_hints'
-    ];
+if (!queryPermission('access_bigquery', 'write', connectionInfo)) {
+  log('GA4 to BigQuery: BigQuery write permission denied for configured table.');
+  data.gtmOnFailure();
+  return;
+}
 
-    // Converts a raw parameter value into an event_params/user_properties
-    // value record. Returns undefined for non-scalar values.
-    const makeParamValue = (value) => {
-      const valueType = getType(value);
-      if (valueType === 'number') {
-        if (value !== value) {
-          return undefined;
-        }
-        const intVal = makeInteger(value);
-        if (intVal === value) {
-          return { 'int_value': intVal };
-        }
-        return { 'float_value': value };
-      }
-      if (valueType === 'string' || valueType === 'boolean') {
-        return { 'string_value': makeString(value) };
-      }
+// O(1) lookup map of top-level BigQuery schema columns to target types
+const schemaColType = {
+  'measurement_id': 'string',
+  'gtm_version': 'string',
+  'client_id': 'string',
+  'user_id': 'string',
+  'language': 'string',
+  'screen_resolution': 'string',
+  'page_location': 'string',
+  'page_hostname': 'string',
+  'page_path': 'string',
+  'page_referrer': 'string',
+  'page_encoding': 'string',
+  'ga_session_id': 'string',
+  'session_engagement': 'string',
+  'page_title': 'string',
+  'event_name': 'string',
+  'ir': 'string',
+  'currency': 'string',
+  'gclid': 'string',
+  'dclid': 'string',
+  'gbraid': 'string',
+  'wbraid': 'string',
+  'gclsrc': 'string',
+  '_gl': 'string',
+  'protocol_version': 'string',
+  'gcs': 'string',
+  'gcd': 'string',
+  'dma': 'string',
+  'dma_cps': 'string',
+  'npa': 'string',
+  'gad_source': 'string',
+  'source_platform': 'string',
+  'campaign_id': 'string',
+  'source': 'string',
+  'medium': 'string',
+  'campaign': 'string',
+  'term': 'string',
+  'content': 'string',
+  'creative_format': 'string',
+  'marketing_tactic': 'string',
+  'firebase_app_id': 'string',
+  'app_instance_id': 'string',
+  'app_version': 'string',
+  'app_name': 'string',
+  'app_installer_id': 'string',
+  'request_count': 'int',
+  'ga_session_number': 'int',
+  'engagement_time_msec': 'int',
+  'value': 'float'
+};
+
+// Explicit mapping of internal sGTM GA4/Ads, campaign, and UTM keys to schema columns
+const internalKeyMap = {
+  'x-ga-measurement_id': 'measurement_id',
+  'x-ga-gtm_version': 'gtm_version',
+  'x-ga-protocol_version': 'protocol_version',
+  'x-ga-request_count': 'request_count',
+  'x-ga-gcs': 'gcs',
+  'x-ga-gcd': 'gcd',
+  'x-ga-dma': 'dma',
+  'x-ga-dma_cps': 'dma_cps',
+  'x-ga-npa': 'npa',
+  'x-ga-mp2-seg': 'session_engagement',
+  'x-ga-mp2-ir': 'ir',
+  'x-ga-app_instance_id': 'app_instance_id',
+  'x-ga-firebase_app_id': 'firebase_app_id',
+  'x-ads-gclid': 'gclid',
+  'x-ads-dclid': 'dclid',
+  'x-ads-gbraid': 'gbraid',
+  'x-ads-wbraid': 'wbraid',
+  'x-ads-gclsrc': 'gclsrc',
+  'x-ads-gad_source': 'gad_source',
+  'ignore_referrer': 'ir',
+  'firebase_id': 'firebase_app_id',
+  'session_engaged': 'session_engagement',
+  'seg': 'session_engagement',
+  'tid': 'measurement_id',
+  'campaign_source': 'source',
+  'campaign_medium': 'medium',
+  'campaign_name': 'campaign',
+  'campaign_term': 'term',
+  'campaign_content': 'content',
+  'utm_source_platform': 'source_platform',
+  'utm_id': 'campaign_id',
+  'utm_source': 'source',
+  'utm_medium': 'medium',
+  'utm_campaign': 'campaign',
+  'utm_term': 'term',
+  'utm_content': 'content',
+  'utm_creative_format': 'creative_format',
+  'utm_marketing_tactic': 'marketing_tactic'
+};
+
+// Event keys handled explicitly or internal to sGTM that must never become event_params
+const nonParamKeySet = {
+  'v': true,
+  'gtm': true,
+  'tft': true,
+  'em': true,
+  'event_timestamp': true,
+  'user_agent': true,
+  'ip_address': true,
+  'ip_override': true,
+  'event_params': true,
+  'user_properties': true,
+  'items': true,
+  'seg': true,
+  'tid': true,
+  'richsstsse': true,
+  'client_hints': true,
+  'user_data': true,
+  'event_location': true
+};
+
+// O(1) whitelist of BigQuery items[] RECORD fields and their target types
+const itemColType = {
+  'item_id': 'string',
+  'item_name': 'string',
+  'item_brand': 'string',
+  'item_variant': 'string',
+  'item_category': 'string',
+  'item_category2': 'string',
+  'item_category3': 'string',
+  'item_category4': 'string',
+  'item_category5': 'string',
+  'coupon': 'string',
+  'affiliation': 'string',
+  'location_id': 'string',
+  'item_list_name': 'string',
+  'promotion_id': 'string',
+  'promotion_name': 'string',
+  'creative_name': 'string',
+  'creative_slot': 'string',
+  'currency': 'string',
+  'item_list_id': 'string',
+  'price': 'float',
+  'quantity': 'float',
+  'item_refund': 'float',
+  'discount': 'float',
+  'index': 'int'
+};
+
+const coerceByType = (val, targetType) => {
+  if (targetType === 'string') return toScalarString(val);
+  if (targetType === 'int') return toSafeInteger(val);
+  if (targetType === 'float') return toFiniteNumber(val);
+  return undefined;
+};
+
+// Converts a scalar value into an event_params/user_properties value record.
+const makeParamValue = (value) => {
+  const valueType = getType(value);
+  if (valueType === 'number') {
+    if (value - value !== 0) {
       return undefined;
-    };
-
-    const paramObj = getRequestQueryParameters() || {};
-    const customEventParams = [];
-    const customUserProperties = [];
-
-    // Parse event parameters (ep.*, epn.*) and user properties (up.*, upn.*)
-    for (const param in paramObj) {
-      const dotIndex = param.indexOf('.');
-      if (dotIndex > -1) {
-        const prefix = param.substring(0, dotIndex);
-        if (prefix === 'ep' || prefix === 'epn' || prefix === 'up' || prefix === 'upn') {
-          const keyString = param.substring(dotIndex + 1);
-
-          if (topLevelKeys.indexOf(keyString) === -1) {
-            const value = paramObj[param];
-            const obj = {
-              'key': keyString,
-              'value': {}
-            };
-
-            if (prefix === 'epn' || prefix === 'upn') {
-              const num = makeNumber(value);
-              const intVal = makeInteger(value);
-              // makeNumber returns NaN (never undefined) for non-numeric input
-              if (num === num) {
-                if (intVal === num) {
-                  obj.value.int_value = intVal;
-                } else {
-                  obj.value.float_value = num;
-                }
-              } else {
-                obj.value.string_value = makeString(value);
-              }
-            } else {
-              // ep./up. parameters are strings by MPv2 definition
-              obj.value.string_value = makeString(value);
-            }
-
-            if (prefix === 'ep' || prefix === 'epn') {
-              customEventParams.push(obj);
-            } else {
-              customUserProperties.push(obj);
-            }
-          }
-        }
+    }
+    if (value <= MAX_SAFE_INT && value >= -MAX_SAFE_INT) {
+      const intVal = makeInteger(value);
+      if (intVal === value) {
+        return { 'int_value': intVal };
       }
     }
+    return { 'float_value': value };
+  }
+  if (valueType === 'string' || valueType === 'boolean') {
+    return { 'string_value': makeString(value) };
+  }
+  return undefined;
+};
 
-    const currentTimestamp = getTimestampMillis() / 1000;
-    const userAgent = getRequestHeader('user-agent');
-    let remoteIp = undefined;
-    if (data.collectIp === true || data.collectIp === 'true') {
-      remoteIp = getRemoteAddress();
+// Single-pass assembly emitting strictly BigQuery schema columns
+const cleanRow = {
+  'event_timestamp': getTimestampMillis() / 1000
+};
+if (resolvedMeasurementId !== undefined) {
+  cleanRow.measurement_id = resolvedMeasurementId;
+}
+const eventParams = [];
+
+for (const key in rawEvent) {
+  const rawVal = rawEvent[key];
+  if (rawVal === undefined || rawVal === null) {
+    continue;
+  }
+
+  const directType = schemaColType[key];
+  if (directType) {
+    const coerced = coerceByType(rawVal, directType);
+    if (coerced !== undefined) {
+      cleanRow[key] = coerced;
     }
+    continue;
+  }
 
-    const filterMeasurementId = data.measurementId || '*';
-    const itemFloatKeys = ['price', 'quantity', 'item_refund', 'discount'];
-    const itemIntKeys = ['index'];
-    const matchedRows = [];
-
-    // Process all events in the batch
-    for (let r = 0; r < rows.length; r++) {
-      const rawRow = rows[r];
-      const eventRow = {};
-
-      // Copy direct keys and map known internal keys without mutating during iteration
-      for (const param in rawRow) {
-        const mappedKey = internalKeyMap[param];
-        if (mappedKey) {
-          if (rawRow[mappedKey] === undefined && eventRow[mappedKey] === undefined) {
-            eventRow[mappedKey] = rawRow[param];
-          }
-        } else if (
-          param.indexOf('x-ga-') !== 0 &&
-          param.indexOf('x-sst-') !== 0 &&
-          param.indexOf('x_ga_') !== 0 &&
-          param.indexOf('mp2_') !== 0 &&
-          param.indexOf('utm_') !== 0
-        ) {
-          eventRow[param] = rawRow[param];
-        }
-      }
-
-      // Set timestamp, user agent, IP
-      eventRow.event_timestamp = currentTimestamp;
-      eventRow.user_agent = userAgent;
-      if (remoteIp !== undefined) {
-        eventRow.ip_address = remoteIp;
-      }
-
-      // Populate query parameters if not present on eventRow
-      if (paramObj.gcd && eventRow.gcd === undefined) eventRow.gcd = paramObj.gcd;
-      if (paramObj.gcs && eventRow.gcs === undefined) eventRow.gcs = paramObj.gcs;
-      if (paramObj.gad_source && eventRow.gad_source === undefined) eventRow.gad_source = paramObj.gad_source;
-      if (paramObj.dma && eventRow.dma === undefined) eventRow.dma = paramObj.dma;
-      if (paramObj.dma_cps && eventRow.dma_cps === undefined) eventRow.dma_cps = paramObj.dma_cps;
-      if (paramObj.npa && eventRow.npa === undefined) eventRow.npa = paramObj.npa;
-      if (paramObj.gclid && eventRow.gclid === undefined) eventRow.gclid = paramObj.gclid;
-      if (paramObj.dclid && eventRow.dclid === undefined) eventRow.dclid = paramObj.dclid;
-      if (paramObj.gbraid && eventRow.gbraid === undefined) eventRow.gbraid = paramObj.gbraid;
-      if (paramObj.wbraid && eventRow.wbraid === undefined) eventRow.wbraid = paramObj.wbraid;
-      if (paramObj.gclsrc && eventRow.gclsrc === undefined) eventRow.gclsrc = paramObj.gclsrc;
-      if (paramObj._gl && eventRow._gl === undefined) eventRow._gl = paramObj._gl;
-      if (paramObj.v && eventRow.protocol_version === undefined) eventRow.protocol_version = paramObj.v;
-      if (paramObj.gtm && eventRow.gtm_version === undefined) eventRow.gtm_version = paramObj.gtm;
-      if (paramObj._s !== undefined && eventRow.request_count === undefined) {
-        const rc = makeInteger(paramObj._s);
-        if (rc === rc) eventRow.request_count = rc;
-      }
-      if (paramObj.utm_source_platform && eventRow.source_platform === undefined) eventRow.source_platform = paramObj.utm_source_platform;
-      if (paramObj.utm_id && eventRow.campaign_id === undefined) eventRow.campaign_id = paramObj.utm_id;
-      if (paramObj.utm_source && eventRow.source === undefined) eventRow.source = paramObj.utm_source;
-      if (paramObj.utm_medium && eventRow.medium === undefined) eventRow.medium = paramObj.utm_medium;
-      if (paramObj.utm_campaign && eventRow.campaign === undefined) eventRow.campaign = paramObj.utm_campaign;
-      if (paramObj.utm_term && eventRow.term === undefined) eventRow.term = paramObj.utm_term;
-      if (paramObj.utm_content && eventRow.content === undefined) eventRow.content = paramObj.utm_content;
-      if (paramObj.utm_creative_format && eventRow.creative_format === undefined) eventRow.creative_format = paramObj.utm_creative_format;
-      if (paramObj.utm_marketing_tactic && eventRow.marketing_tactic === undefined) eventRow.marketing_tactic = paramObj.utm_marketing_tactic;
-
-      // Resolve measurement ID fallback
-      if (!eventRow.measurement_id && paramObj.tid) {
-        eventRow.measurement_id = paramObj.tid;
-      }
-
-      // Coerce string, integer, and float top-level columns to prevent batch rejection
-      for (let s = 0; s < stringKeys.length; s++) {
-        const sKey = stringKeys[s];
-        if (eventRow[sKey] !== undefined && eventRow[sKey] !== null) {
-          eventRow[sKey] = makeString(eventRow[sKey]);
-        }
-      }
-      for (let n = 0; n < intKeys.length; n++) {
-        const iKey = intKeys[n];
-        if (eventRow[iKey] !== undefined) {
-          const intVal = makeInteger(eventRow[iKey]);
-          eventRow[iKey] = (intVal === intVal) ? intVal : undefined;
-        }
-      }
-      for (let f = 0; f < floatKeys.length; f++) {
-        const fKey = floatKeys[f];
-        if (eventRow[fKey] !== undefined) {
-          const floatVal = makeNumber(eventRow[fKey]);
-          eventRow[fKey] = (floatVal === floatVal) ? floatVal : undefined;
-        }
-      }
-
-      // Coerce items array elements if present
-      if (getType(eventRow.items) === 'array') {
-        const cleanItems = [];
-        for (let idx = 0; idx < eventRow.items.length; idx++) {
-          const rawItem = eventRow.items[idx];
-          if (getType(rawItem) === 'object') {
-            const cleanItem = {};
-            for (const itemKey in rawItem) {
-              if (rawItem[itemKey] !== undefined && rawItem[itemKey] !== null) {
-                if (itemFloatKeys.indexOf(itemKey) > -1) {
-                  const fVal = makeNumber(rawItem[itemKey]);
-                  if (fVal === fVal) cleanItem[itemKey] = fVal;
-                } else if (itemIntKeys.indexOf(itemKey) > -1) {
-                  const iVal = makeInteger(rawItem[itemKey]);
-                  if (iVal === iVal) cleanItem[itemKey] = iVal;
-                } else {
-                  cleanItem[itemKey] = makeString(rawItem[itemKey]);
-                }
-              }
-            }
-            cleanItems.push(cleanItem);
-          }
-        }
-        eventRow.items = cleanItems;
-      } else if (eventRow.items !== undefined) {
-        eventRow.items = undefined;
-      }
-
-      // Build event_params: batched events carry their own params in the
-      // request body, so harvest this event's custom keys first, then add
-      // shared query-string params not already present.
-      const eventParams = [];
-      const seenParamKeys = {};
-      for (const key in eventRow) {
-        if (key.indexOf('-') === -1 &&
-            key.indexOf('.') === -1 &&
-            key[0] !== '_' &&
-            topLevelKeys.indexOf(key) === -1 &&
-            nonParamKeys.indexOf(key) === -1) {
-          const paramValue = makeParamValue(eventRow[key]);
-          if (paramValue) {
-            eventParams.push({ 'key': key, 'value': paramValue });
-            seenParamKeys[key] = true;
-          }
-        }
-      }
-      for (let ep = 0; ep < customEventParams.length; ep++) {
-        if (!seenParamKeys[customEventParams[ep].key]) {
-          eventParams.push(customEventParams[ep]);
-        }
-      }
-
-      // Build user_properties: from the event's own user-properties object
-      // (normalized from x-ga-mp2-user_properties), then shared query-string
-      // properties not already present.
-      const userProps = [];
-      const seenUserPropKeys = {};
-      if (getType(eventRow.user_properties) === 'object') {
-        for (const key in eventRow.user_properties) {
-          const propValue = makeParamValue(eventRow.user_properties[key]);
-          if (propValue) {
-            userProps.push({ 'key': key, 'value': propValue });
-            seenUserPropKeys[key] = true;
-          }
-        }
-      }
-      for (let up = 0; up < customUserProperties.length; up++) {
-        if (!seenUserPropKeys[customUserProperties[up].key]) {
-          userProps.push(customUserProperties[up]);
-        }
-      }
-
-      eventRow.event_params = eventParams;
-      eventRow.user_properties = userProps;
-
-      // Check measurement ID filter and strip any undefined keys
-      if (filterMeasurementId === '*' || eventRow.measurement_id === filterMeasurementId) {
-        const cleanRow = {};
-        for (const k in eventRow) {
-          if (eventRow[k] !== undefined) {
-            cleanRow[k] = eventRow[k];
-          }
-        }
-        matchedRows.push(cleanRow);
+  const mappedCol = internalKeyMap[key];
+  if (mappedCol) {
+    if (rawEvent[mappedCol] === undefined && cleanRow[mappedCol] === undefined) {
+      const coerced = coerceByType(rawVal, schemaColType[mappedCol]);
+      if (coerced !== undefined) {
+        cleanRow[mappedCol] = coerced;
       }
     }
+    continue;
+  }
 
-    if (matchedRows.length === 0) {
-      data.gtmOnSuccess();
-    } else {
-      BigQuery.insert(connectionInfo, matchedRows, options)
-        .then((result) => {
-          data.gtmOnSuccess();
-        }, (error) => {
-          log('GA4 to BigQuery: BigQuery insertion failed: ' + JSON.stringify(error));
-          data.gtmOnFailure();
-        });
+  if (
+    !nonParamKeySet[key] &&
+    key.indexOf('-') === -1 &&
+    key.indexOf('.') === -1 &&
+    key.charAt(0) !== '_' &&
+    key.indexOf('x_ga_') !== 0 &&
+    key.indexOf('mp2_') !== 0 &&
+    key.indexOf('utm_') !== 0
+  ) {
+    const paramValue = makeParamValue(rawVal);
+    if (paramValue) {
+      eventParams.push({ 'key': key, 'value': paramValue });
     }
-  } else {
-    data.gtmOnSuccess();
   }
 }
+
+// Populate user_agent and optional ip_address from Event Data (honors GTM Transformations)
+const userAgent = toScalarString(rawEvent.user_agent);
+if (userAgent !== undefined) {
+  cleanRow.user_agent = userAgent;
+}
+
+if (data.collectIp === true || data.collectIp === 'true') {
+  const rawIp = rawEvent.ip_override !== undefined ? rawEvent.ip_override : rawEvent.ip_address;
+  const ipVal = toScalarString(rawIp);
+  if (ipVal !== undefined) {
+    cleanRow.ip_address = ipVal;
+  }
+}
+
+// Extract _gl from x-ga-system_properties if not already populated
+if (cleanRow._gl === undefined && getType(rawEvent['x-ga-system_properties']) === 'object') {
+  const sysGl = toScalarString(rawEvent['x-ga-system_properties'].gl);
+  if (sysGl !== undefined) {
+    cleanRow._gl = sysGl;
+  }
+}
+
+// Derive missing page_hostname, page_path, and landing-page attribution params from page_location
+if (cleanRow.page_location) {
+  const parsedPage = parseUrl(cleanRow.page_location);
+  if (parsedPage) {
+    if (cleanRow.page_hostname === undefined && parsedPage.hostname) {
+      cleanRow.page_hostname = parsedPage.hostname;
+    }
+    if (cleanRow.page_path === undefined && parsedPage.pathname) {
+      cleanRow.page_path = parsedPage.pathname;
+    }
+    const searchParams = parsedPage.searchParams;
+    if (searchParams) {
+      const urlFallbackMap = {
+        'gclid': 'gclid',
+        'dclid': 'dclid',
+        'gbraid': 'gbraid',
+        'wbraid': 'wbraid',
+        'gclsrc': 'gclsrc',
+        '_gl': '_gl',
+        'gad_source': 'gad_source',
+        'utm_source_platform': 'source_platform',
+        'utm_id': 'campaign_id',
+        'utm_source': 'source',
+        'utm_medium': 'medium',
+        'utm_campaign': 'campaign',
+        'utm_term': 'term',
+        'utm_content': 'content',
+        'utm_creative_format': 'creative_format',
+        'utm_marketing_tactic': 'marketing_tactic'
+      };
+      for (const qp in urlFallbackMap) {
+        const col = urlFallbackMap[qp];
+        if (cleanRow[col] === undefined && searchParams[qp] !== undefined) {
+          const qpVal = getType(searchParams[qp]) === 'array' ? searchParams[qp][0] : searchParams[qp];
+          const strVal = toScalarString(qpVal);
+          if (strVal !== undefined && strVal !== '') {
+            cleanRow[col] = strVal;
+          }
+        }
+      }
+    }
+  }
+}
+
+// Sanitize ecommerce items array against the BigQuery schema whitelist
+if (getType(rawEvent.items) === 'array') {
+  const cleanItems = [];
+  for (let idx = 0; idx < rawEvent.items.length; idx++) {
+    const rawItem = rawEvent.items[idx];
+    if (getType(rawItem) === 'object') {
+      const cleanItem = {};
+      let hasField = false;
+      for (const itemKey in rawItem) {
+        const targetType = itemColType[itemKey];
+        if (targetType && rawItem[itemKey] !== undefined && rawItem[itemKey] !== null) {
+          const coerced = coerceByType(rawItem[itemKey], targetType);
+          if (coerced !== undefined) {
+            cleanItem[itemKey] = coerced;
+            hasField = true;
+          }
+        }
+      }
+      if (hasField) {
+        cleanItems.push(cleanItem);
+      }
+    }
+  }
+  cleanRow.items = cleanItems;
+}
+
+// Build user_properties (direct user_properties takes precedence over x-ga-mp2-user_properties)
+const userProps = [];
+const seenUserPropKeys = {};
+const collectUserProps = (propObj) => {
+  if (getType(propObj) !== 'object') return;
+  for (const key in propObj) {
+    if (!seenUserPropKeys[key]) {
+      const propValue = makeParamValue(propObj[key]);
+      if (propValue) {
+        userProps.push({ 'key': key, 'value': propValue });
+        seenUserPropKeys[key] = true;
+      }
+    }
+  }
+};
+collectUserProps(rawEvent.user_properties);
+collectUserProps(rawEvent['x-ga-mp2-user_properties']);
+
+cleanRow.event_params = eventParams;
+cleanRow.user_properties = userProps;
+
+const options = {
+  'ignoreUnknownValues': true,
+  'skipInvalidRows': false
+};
+
+BigQuery.insert(connectionInfo, [cleanRow], options)
+  .then(() => {
+    data.gtmOnSuccess();
+  }, (error) => {
+    const reasons = [];
+    if (getType(error) === 'array') {
+      for (let i = 0; i < error.length; i++) {
+        const item = error[i];
+        if (item && item.reason) {
+          reasons.push(item.reason);
+        } else if (item && getType(item.errors) === 'array') {
+          for (let j = 0; j < item.errors.length; j++) {
+            if (item.errors[j] && item.errors[j].reason) {
+              reasons.push(item.errors[j].reason);
+            }
+          }
+        }
+      }
+    }
+    if (reasons.length === 0) {
+      reasons.push('unknown');
+    }
+    log('GA4 to BigQuery: BigQuery insertion failed: ' + JSON.stringify(reasons));
+    data.gtmOnFailure();
+  });
 
 
 ___SERVER_PERMISSIONS___
@@ -585,26 +634,12 @@ ___SERVER_PERMISSIONS___
   {
     "instance": {
       "key": {
-        "publicId": "read_request",
+        "publicId": "read_event_data",
         "versionId": "1"
       },
       "param": [
         {
-          "key": "requestAccess",
-          "value": {
-            "type": 1,
-            "string": "any"
-          }
-        },
-        {
-          "key": "headerAccess",
-          "value": {
-            "type": 1,
-            "string": "any"
-          }
-        },
-        {
-          "key": "queryParameterAccess",
+          "key": "eventDataAccess",
           "value": {
             "type": 1,
             "string": "any"
@@ -644,10 +679,10 @@ ___SERVER_PERMISSIONS___
 ___TESTS___
 
 scenarios:
-- name: Missing required configuration fails tag
+- name: Missing or whitespace-only configuration fails tag
   code: |
     const mockData = {
-      projectId: '',
+      projectId: '   ',
       datasetId: 'analytics',
       tableId: 'events'
     };
@@ -656,7 +691,7 @@ scenarios:
 
     assertApi('logToConsole').wasCalled();
     assertApi('gtmOnFailure').wasCalled();
-- name: Non-MPv2 request completes with success without writing
+- name: Missing event data completes with success without writing
   code: |
     const mockData = {
       projectId: 'my-project',
@@ -664,12 +699,205 @@ scenarios:
       tableId: 'events'
     };
 
-    mock('isRequestMpv2', () => false);
+    mock('getAllEventData', () => undefined);
 
     runCode(mockData);
 
     assertApi('gtmOnSuccess').wasCalled();
-- name: Successfully processes and inserts MPv2 events into BigQuery
+- name: Successfully maps sGTM GA4 event data, Ads/campaign signals, URL fallbacks, and user properties
+  code: |
+    const mockData = {
+      projectId: ' my-project ',
+      datasetId: 'analytics',
+      tableId: 'events',
+      measurementId: '*',
+      collectIp: true
+    };
+
+    const Promise = require('Promise');
+
+    mock('getAllEventData', () => ({
+      event_name: 'page_view',
+      'x-ga-measurement_id': 'G-123456',
+      'x-ga-protocol_version': '2',
+      'x-ga-gtm_version': '45je5280v87012345za200',
+      'x-ga-request_count': 3,
+      'x-ga-gcs': 'G111',
+      'x-ga-gcd': '13t3t3t2t5',
+      'x-ga-dma': true,
+      'x-ga-dma_cps': 'sypham',
+      'x-ga-npa': '0',
+      'x-ga-mp2-seg': 1,
+      'x-ga-app_instance_id': 'app-inst-9',
+      'x-ga-em': 'tv.1~em.secret',
+      'x-ga-system_properties': { gl: '1*sys_linker' },
+      'x-ads-gclid': 'GCLID_FROM_EVENT',
+      'x-ads-gad_source': '1',
+      ignore_referrer: true,
+      campaign_source: 'google',
+      campaign_medium: 'cpc',
+      ga_session_id: 1725791334,
+      page_location: 'https://example.com/shop/shoes?utm_source=fallback&utm_campaign=spring&utm_content=banner&gbraid=GB123',
+      user_agent: 'Mozilla/5.0',
+      ip_override: '1.2.3.4',
+      user_data: { email_address: 'pii@example.com' },
+      client_hints: { mobile: true },
+      custom_score: 42,
+      ratio: 1.5,
+      zero_metric: 0,
+      my_utm_flag: 'keep_me',
+      'mp2_temp': 'val',
+      user_properties: {
+        loyalty_tier: 'vip'
+      },
+      'x-ga-mp2-user_properties': {
+        loyalty_tier: 'platinum',
+        plan: 'pro'
+      }
+    }));
+    mock('queryPermission', () => true);
+    mock('getTimestampMillis', () => 1700000000000);
+
+    let insertedConn = null;
+    let insertedRows = [];
+    mock('BigQuery', {
+      insert: (conn, rows, opts) => {
+        insertedConn = conn;
+        insertedRows = rows;
+        return Promise.create((resolve) => {
+          resolve();
+        });
+      }
+    });
+
+    runCode(mockData);
+
+    assertApi('gtmOnSuccess').wasCalled();
+    assertThat(insertedConn).isEqualTo({
+      projectId: 'my-project',
+      datasetId: 'analytics',
+      tableId: 'events'
+    });
+    assertThat(insertedRows.length).isEqualTo(1);
+    const row = insertedRows[0];
+    assertThat(row.event_timestamp).isEqualTo(1700000000);
+    assertThat(row.measurement_id).isEqualTo('G-123456');
+    assertThat(row.protocol_version).isEqualTo('2');
+    assertThat(row.gtm_version).isEqualTo('45je5280v87012345za200');
+    assertThat(row.request_count).isEqualTo(3);
+    assertThat(row.gcs).isEqualTo('G111');
+    assertThat(row.gcd).isEqualTo('13t3t3t2t5');
+    assertThat(row.dma).isEqualTo('true');
+    assertThat(row.dma_cps).isEqualTo('sypham');
+    assertThat(row.npa).isEqualTo('0');
+    assertThat(row.session_engagement).isEqualTo('1');
+    assertThat(row.ir).isEqualTo('true');
+    assertThat(row.app_instance_id).isEqualTo('app-inst-9');
+    assertThat(row._gl).isEqualTo('1*sys_linker');
+    assertThat(row.gclid).isEqualTo('GCLID_FROM_EVENT');
+    assertThat(row.gad_source).isEqualTo('1');
+    assertThat(row.gbraid).isEqualTo('GB123');
+    assertThat(row.source).isEqualTo('google');
+    assertThat(row.medium).isEqualTo('cpc');
+    assertThat(row.campaign).isEqualTo('spring');
+    assertThat(row.content).isEqualTo('banner');
+    assertThat(row.page_hostname).isEqualTo('example.com');
+    assertThat(row.page_path).isEqualTo('/shop/shoes');
+    assertThat(row.ga_session_id).isEqualTo('1725791334');
+    assertThat(row.user_agent).isEqualTo('Mozilla/5.0');
+    assertThat(row.ip_address).isEqualTo('1.2.3.4');
+    // Custom params and sensitive/internal objects must NOT leak to top-level row
+    assertThat(row.custom_score).isUndefined();
+    assertThat(row.user_data).isUndefined();
+    assertThat(row.client_hints).isUndefined();
+    assertThat(row.ip_override).isUndefined();
+    assertThat(row.event_params).isEqualTo([
+      { key: 'custom_score', value: { int_value: 42 } },
+      { key: 'ratio', value: { float_value: 1.5 } },
+      { key: 'zero_metric', value: { int_value: 0 } },
+      { key: 'my_utm_flag', value: { string_value: 'keep_me' } }
+    ]);
+    assertThat(row.user_properties).isEqualTo([
+      { key: 'loyalty_tier', value: { string_value: 'vip' } },
+      { key: 'plan', value: { string_value: 'pro' } }
+    ]);
+- name: Strict numeric coercion rejects invalid strings, null, empty string, booleans, Infinity, and unsafe ints
+  code: |
+    const mockData = {
+      projectId: 'my-project',
+      datasetId: 'analytics',
+      tableId: 'events',
+      measurementId: '*',
+      collectIp: false
+    };
+
+    const Promise = require('Promise');
+    const makeNumber = require('makeNumber');
+
+    mock('getAllEventData', () => ({
+      event_name: 'purchase',
+      tid: 'G-FALLBACK',
+      'x-ga-measurement_id': 'G-123456',
+      'x-ga-request_count': 'invalid_int',
+      ga_session_number: '',
+      engagement_time_msec: makeNumber('1e21'),
+      value: null,
+      client_id: 12345,
+      user_id: 987,
+      ip_override: '1.2.3.4',
+      huge_param: makeNumber('1e21'),
+      inf_param: makeNumber('Infinity'),
+      items: [
+        {
+          item_id: 101,
+          price: '19.99',
+          quantity: '',
+          discount: false,
+          item_refund: 'Infinity',
+          index: 'bad_idx',
+          unknown_item_field: 'should_be_stripped'
+        },
+        {
+          item_id: 'sku-2',
+          price: 0,
+          quantity: '2',
+          index: '1'
+        }
+      ]
+    }));
+    mock('queryPermission', () => true);
+    mock('getTimestampMillis', () => 1700000000000);
+
+    let insertedRows = [];
+    mock('BigQuery', {
+      insert: (conn, rows, opts) => {
+        insertedRows = rows;
+        return Promise.create((resolve) => {
+          resolve();
+        });
+      }
+    });
+
+    runCode(mockData);
+
+    assertApi('gtmOnSuccess').wasCalled();
+    const row = insertedRows[0];
+    assertThat(row.measurement_id).isEqualTo('G-123456');
+    assertThat(row.request_count).isUndefined();
+    assertThat(row.ga_session_number).isUndefined();
+    assertThat(row.engagement_time_msec).isUndefined();
+    assertThat(row.value).isUndefined();
+    assertThat(row.ip_address).isUndefined();
+    assertThat(row.client_id).isEqualTo('12345');
+    assertThat(row.user_id).isEqualTo('987');
+    assertThat(row.items).isEqualTo([
+      { item_id: '101', price: 19.99 },
+      { item_id: 'sku-2', price: 0, quantity: 2, index: 1 }
+    ]);
+    assertThat(row.event_params).isEqualTo([
+      { key: 'huge_param', value: { float_value: makeNumber('1e21') } }
+    ]);
+- name: BigQuery insert rejection logs only error reasons without PII and calls gtmOnFailure
   code: |
     const mockData = {
       projectId: 'my-project',
@@ -681,76 +909,36 @@ scenarios:
 
     const Promise = require('Promise');
 
-    mock('isRequestMpv2', () => true);
-    mock('extractEventsFromMpv2', () => [{
+    mock('getAllEventData', () => ({
       event_name: 'page_view',
       'x-ga-measurement_id': 'G-123456',
-      'x-ga-dma': true,
-      'x-ga-em': 'tv.1~em.secret',
-      ga_session_id: 1725791334,
-      seg: 1,
-      page_location: 'https://example.com/home',
-      custom_score: 42,
-      my_utm_flag: 'keep_me',
-      'mp2_temp': 'val',
-      'x-ga-mp2-user_properties': {
-        loyalty_tier: 'platinum'
-      }
-    }]);
-    mock('getRequestQueryParameters', () => ({
-      tid: 'G-123456',
-      v: '2',
-      gtm: '45je5280v87012345za200',
-      _s: '3',
-      dma_cps: 'sypham',
-      utm_source: 'google',
-      utm_medium: 'cpc',
-      gcd: '13t3t3t2t5',
-      'ep.search_term': 'test',
-      'epn.ratio': '1.5',
-      'up.plan': 'pro'
+      ip_override: '198.51.100.42',
+      user_id: 'secret-user-99'
     }));
-    mock('getRequestHeader', (header) => header === 'user-agent' ? 'Mozilla/5.0' : undefined);
-    mock('getRemoteAddress', () => '1.2.3.4');
+    mock('queryPermission', () => true);
     mock('getTimestampMillis', () => 1700000000000);
 
-    let insertedRows = [];
+    let loggedMsg = '';
+    mock('logToConsole', (msg) => {
+      loggedMsg = msg;
+    });
+
     mock('BigQuery', {
       insert: (conn, rows, opts) => {
-        insertedRows = rows;
-        return Promise.create((resolve) => {
-          resolve({ success: true });
+        return Promise.create((resolve, reject) => {
+          reject([{
+            errors: [{ reason: 'invalid' }],
+            row: { ip_address: '198.51.100.42', user_id: 'secret-user-99' }
+          }]);
         });
       }
     });
 
     runCode(mockData);
 
-    assertApi('gtmOnSuccess').wasCalled();
-    assertThat(insertedRows.length).isEqualTo(1);
-    assertThat(insertedRows[0].source).isEqualTo('google');
-    assertThat(insertedRows[0].medium).isEqualTo('cpc');
-    assertThat(insertedRows[0].session_engagement).isEqualTo('1');
-    assertThat(insertedRows[0].ga_session_id).isEqualTo('1725791334');
-    assertThat(insertedRows[0].dma).isEqualTo('true');
-    assertThat(insertedRows[0].protocol_version).isEqualTo('2');
-    assertThat(insertedRows[0].gtm_version).isEqualTo('45je5280v87012345za200');
-    assertThat(insertedRows[0].request_count).isEqualTo(3);
-    assertThat(insertedRows[0].dma_cps).isEqualTo('sypham');
-    assertThat(insertedRows[0].gcd).isEqualTo('13t3t3t2t5');
-    assertThat(insertedRows[0].ip_address).isEqualTo('1.2.3.4');
-    assertThat(insertedRows[0].measurement_id).isEqualTo('G-123456');
-    assertThat(insertedRows[0].event_params).isEqualTo([
-      { key: 'custom_score', value: { int_value: 42 } },
-      { key: 'my_utm_flag', value: { string_value: 'keep_me' } },
-      { key: 'search_term', value: { string_value: 'test' } },
-      { key: 'ratio', value: { float_value: 1.5 } }
-    ]);
-    assertThat(insertedRows[0].user_properties).isEqualTo([
-      { key: 'loyalty_tier', value: { string_value: 'platinum' } },
-      { key: 'plan', value: { string_value: 'pro' } }
-    ]);
-- name: BigQuery insert rejection calls gtmOnFailure
+    assertApi('gtmOnFailure').wasCalled();
+    assertThat(loggedMsg).isEqualTo('GA4 to BigQuery: BigQuery insertion failed: ["invalid"]');
+- name: Denied BigQuery permission fails gracefully without invoking BigQuery.insert
   code: |
     const mockData = {
       projectId: 'my-project',
@@ -759,21 +947,16 @@ scenarios:
       measurementId: '*'
     };
 
-    const Promise = require('Promise');
-
-    mock('isRequestMpv2', () => true);
-    mock('extractEventsFromMpv2', () => [{
+    mock('getAllEventData', () => ({
       event_name: 'page_view',
-      measurement_id: 'G-123456'
-    }]);
-    mock('getRequestQueryParameters', () => ({}));
-    mock('getTimestampMillis', () => 1700000000000);
+      'x-ga-measurement_id': 'G-123456'
+    }));
+    mock('queryPermission', () => false);
 
+    let inserted = false;
     mock('BigQuery', {
-      insert: (conn, rows, opts) => {
-        return Promise.create((resolve, reject) => {
-          reject([{ errors: [{ reason: 'invalid' }] }]);
-        });
+      insert: () => {
+        inserted = true;
       }
     });
 
@@ -781,76 +964,8 @@ scenarios:
 
     assertApi('logToConsole').wasCalled();
     assertApi('gtmOnFailure').wasCalled();
-- name: Batch of events preserves event-level precedence and sanitizes bad numeric values
-  code: |
-    const mockData = {
-      projectId: 'my-project',
-      datasetId: 'analytics',
-      tableId: 'events',
-      measurementId: '*',
-      collectIp: false
-    };
-
-    const Promise = require('Promise');
-
-    mock('isRequestMpv2', () => true);
-    mock('extractEventsFromMpv2', () => [
-      {
-        event_name: 'purchase',
-        tid: 'G-123456',
-        'x-ga-request_count': 7,
-        'x-ga-protocol_version': 2,
-        client_id: 12345,
-        user_id: 987,
-        value: 'free',
-        items: [{ item_id: 101, price: '19.99', quantity: 'bad', index: '1' }]
-      },
-      {
-        event_name: 'scroll',
-        measurement_id: 'G-123456',
-        value: '25.5',
-        items: 'malformed'
-      }
-    ]);
-    mock('getRequestQueryParameters', () => ({
-      tid: 'G-FALLBACK',
-      _s: 'invalid_int',
-      v: '1',
-      utm_source: 'newsletter'
-    }));
-    mock('getRemoteAddress', () => '1.2.3.4');
-    mock('getTimestampMillis', () => 1700000000000);
-
-    let insertedRows = [];
-    mock('BigQuery', {
-      insert: (conn, rows, opts) => {
-        insertedRows = rows;
-        return Promise.create((resolve) => {
-          resolve({ success: true });
-        });
-      }
-    });
-
-    runCode(mockData);
-
-    assertApi('gtmOnSuccess').wasCalled();
-    assertThat(insertedRows.length).isEqualTo(2);
-    assertThat(insertedRows[0].measurement_id).isEqualTo('G-123456');
-    assertThat(insertedRows[0].request_count).isEqualTo(7);
-    assertThat(insertedRows[0].protocol_version).isEqualTo('2');
-    assertThat(insertedRows[0].client_id).isEqualTo('12345');
-    assertThat(insertedRows[0].user_id).isEqualTo('987');
-    assertThat(insertedRows[0].value).isUndefined();
-    assertThat(insertedRows[0].ip_address).isUndefined();
-    assertThat(insertedRows[0].source).isEqualTo('newsletter');
-    assertThat(insertedRows[0].items).isEqualTo([
-      { item_id: '101', price: 19.99, index: 1 }
-    ]);
-    assertThat(insertedRows[1].request_count).isUndefined();
-    assertThat(insertedRows[1].value).isEqualTo(25.5);
-    assertThat(insertedRows[1].items).isUndefined();
-    assertThat(insertedRows[1].source).isEqualTo('newsletter');
-- name: Measurement ID filter drops non-matching events
+    assertThat(inserted).isEqualTo(false);
+- name: Measurement ID filter short-circuits non-matching events
   code: |
     const mockData = {
       projectId: 'my-project',
@@ -859,22 +974,15 @@ scenarios:
       measurementId: 'G-MATCHED'
     };
 
-    const Promise = require('Promise');
-
-    mock('isRequestMpv2', () => true);
-    mock('extractEventsFromMpv2', () => [{
+    mock('getAllEventData', () => ({
       event_name: 'page_view',
-      measurement_id: 'G-OTHER'
-    }]);
-    mock('getRequestQueryParameters', () => ({}));
+      'x-ga-measurement_id': 'G-OTHER'
+    }));
 
     let inserted = false;
     mock('BigQuery', {
-      insert: (conn, rows, opts) => {
+      insert: () => {
         inserted = true;
-        return Promise.create((resolve) => {
-          resolve({ success: true });
-        });
       }
     });
 
@@ -893,29 +1001,29 @@ scenarios:
 
     const Promise = require('Promise');
 
-    mock('isRequestMpv2', () => true);
-    mock('extractEventsFromMpv2', () => [{
+    mock('getAllEventData', () => ({
       event_name: 'page_view',
-      measurement_id: 'G-ANY'
-    }]);
-    mock('getRequestQueryParameters', () => ({}));
+      'x-ga-measurement_id': 'G-ANY'
+    }));
+    mock('queryPermission', () => true);
 
     let inserted = false;
     mock('BigQuery', {
       insert: (conn, rows, opts) => {
         inserted = true;
         return Promise.create((resolve) => {
-          resolve({ success: true });
+          resolve();
         });
       }
     });
 
     runCode(mockData);
 
+    assertApi('gtmOnSuccess').wasCalled();
     assertThat(inserted).isEqualTo(true);
 setup: ''
 
 
 ___NOTES___
 
-Updated with support for batch events, Consent Mode v2 (gcd), Google Ads (gad_source), DMA signals, async promise lifecycle, and comprehensive unit tests.
+Migrated to sGTM Event Data API (getAllEventData) with Transformations compatibility, single-pass O(1) schema mapping, strict numeric coercion, full Google Ads/GA4 attribution coverage, least-privilege read_event_data permission, and PII-safe error logging.

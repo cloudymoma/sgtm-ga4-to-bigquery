@@ -63,15 +63,11 @@ PROJECT_NUMBER=$(gcloud projects describe "$SGTM_PROJECT_ID" --format="value(pro
 gcloud projects add-iam-policy-binding "$BQ_PROJECT_ID" \
   --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
   --role="roles/bigquery.dataEditor"
-gcloud projects add-iam-policy-binding "$BQ_PROJECT_ID" \
-  --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
-  --role="roles/bigquery.jobUser"
 ```
 
 > [!NOTE]
-> Granting a role the account already holds is a safe no-op. If your organization uses a custom service account or dataset-level IAM, ensure it holds:
-> * **BigQuery Data Editor** (`roles/bigquery.dataEditor`) on the target dataset (or the BigQuery project).
-> * **BigQuery Job User** (`roles/bigquery.jobUser`) on the BigQuery project.
+> * `BigQuery.insert()` uses the BigQuery Streaming Insert API (`tabledata.insertAll`), which only requires **BigQuery Data Editor** (`roles/bigquery.dataEditor`); `roles/bigquery.jobUser` is not needed. Granting a role the account already holds is a safe no-op.
+> * **Least-Privilege Production Tip**: In multi-container centralized BigQuery projects, consider giving each Cloud Run service its own custom service account and granting `roles/bigquery.dataEditor` at the **dataset** level rather than the project level so each container can only write to its own dataset.
 
 
 ---
@@ -91,30 +87,55 @@ gcloud projects add-iam-policy-binding "$BQ_PROJECT_ID" \
 
 Open **Google Cloud Shell** (click the `>_` icon in the top-right corner of the [Google Cloud Console](https://console.cloud.google.com/)).
 
-Edit the first 3 lines below, then copy & paste the whole block to deploy:
+Following the official Google Tag Manager Server-side Cloud Run manual setup architecture, deploy a **Preview Server** (strictly `--max-instances=1` for GTM Preview/Debug mode) and a **Tagging Server** (`--no-cpu-throttling`, `--timeout=60`, `--update-env-vars`, linked via `PREVIEW_SERVER_URL`).
+
+Edit the first 4 lines below, then copy & paste the whole block to deploy:
 
 ```bash
 PROJECT_ID="my-sgtm-project"     # <-- your GCP project ID (hosts ALL your sGTM servers)
 SERVICE_NAME="gtm-server-site1"  # <-- pick a unique name for THIS GTM container
+REGION="us-central1"             # <-- closest Cloud Run region (e.g. europe-west1, asia-northeast1)
 CONTAINER_CONFIG="aWQ9..."       # <-- the Container Config string from Step 1
 
 gcloud config set project "$PROJECT_ID"
-gcloud run deploy "$SERVICE_NAME" \
+
+# 1. Deploy the Preview Server (max-instances MUST be 1 for GTM Preview mode)
+gcloud run deploy "${SERVICE_NAME}-preview" \
   --image="gcr.io/cloud-tagging-10302018/gtm-cloud-image:stable" \
-  --region=us-central1 \
-  --set-env-vars="CONTAINER_CONFIG=$CONTAINER_CONFIG" \
+  --region="$REGION" \
+  --update-env-vars="RUN_AS_PREVIEW_SERVER=true,CONTAINER_CONFIG=$CONTAINER_CONFIG" \
   --cpu=1 \
   --memory=512Mi \
-  --min-instances=1 \
+  --min-instances=0 \
+  --max-instances=1 \
+  --timeout=60 \
+  --no-cpu-throttling \
+  --allow-unauthenticated
+
+PREVIEW_URL=$(gcloud run services describe "${SERVICE_NAME}-preview" \
+  --region="$REGION" --format="value(status.url)")
+
+# 2. Deploy the Production Tagging Server (use --min-instances=2 for production HA; 1 for low-traffic/dev)
+gcloud run deploy "$SERVICE_NAME" \
+  --image="gcr.io/cloud-tagging-10302018/gtm-cloud-image:stable" \
+  --region="$REGION" \
+  --update-env-vars="PREVIEW_SERVER_URL=$PREVIEW_URL,CONTAINER_CONFIG=$CONTAINER_CONFIG" \
+  --cpu=1 \
+  --memory=512Mi \
+  --min-instances=2 \
   --max-instances=10 \
+  --timeout=60 \
+  --no-cpu-throttling \
   --allow-unauthenticated
 ```
 
 > [!TIP]
 > * **Have more than one GTM container?** Run the same block again with a different `SERVICE_NAME` and that container's own `CONTAINER_CONFIG`. All services live side by side in the same GCP project.
-> * You can change `--region=us-central1` to your preferred region (e.g. `europe-west1`, `asia-northeast1`).
+> * **Verify health**: Open `https://<your-tagging-service-url>/healthy` in your browser (or `curl`) — it should return `200 OK` (`ok`).
+> * **Keep the sGTM image up to date**: Re-run the `gcloud run deploy` commands above periodically to pull the latest `gcr.io/cloud-tagging-10302018/gtm-cloud-image:stable` security and runtime updates (`--update-env-vars` preserves existing environment variables). Never allocate more than `1` vCPU per instance (sGTM is single-process Node.js).
+> * **Production custom domain & logging cost**: Map your tagging server to a first-party subdomain or same-origin path (e.g. `example.com/analytics`) to preserve first-party cookies. For high-volume containers (>1M requests/month), add a Cloud Logging exclusion filter `NOT LOG_ID("run.googleapis.com/requests")` to avoid high request-logging charges.
 
-Once the command finishes, Cloud Run will output your **Service URL** (e.g., `https://gtm-server-xxxxxx-uc.a.run.app`). 
+Once the command finishes, Cloud Run will output your Tagging Server **Service URL** (e.g., `https://gtm-server-xxxxxx-uc.a.run.app`).
 
 **Connect URL back to GTM**:
 1. In Google Tag Manager, navigate to **Admin** → **Container Settings**.
@@ -135,11 +156,11 @@ The script will:
 2. Enable the BigQuery API (`bigquery.googleapis.com`) in that project.
 3. Prompt for your **BigQuery Location/Region** (e.g. `US`, `EU`, `asia-northeast1`, default: `US`).
 4. Prompt for your **Dataset ID** (e.g. `analytics_site1`) and **Table ID** (e.g. `events`).
-5. Create the dataset and table (partitioned daily on `event_timestamp` and clustered on `event_name` and `ga_session_id`), and apply the latest schema (`sgtm_ga4_to_bigquery_schema.json`).
+5. Create the dataset and table (partitioned daily on `event_timestamp` and clustered on `event_name`, `measurement_id`, `ga_session_id`, and `client_id`, with optional `--require_partition_filter`), or safely append any missing nullable columns to an existing table.
 
 > [!IMPORTANT]
 > **Upgrading an Existing Deployment**:
-> * Because `BigQuery.insert` runs with `ignoreUnknownValues: true`, newly added columns (such as `dma_cps`) will be silently ignored by BigQuery unless your existing table's schema is updated. Whenever you update `template.tpl`, re-run `bash deploy.sh` (or run `bq update --schema sgtm_ga4_to_bigquery_schema.json PROJECT_ID:DATASET_ID.TABLE_ID`) to add new nullable columns in place.
+> * Because `BigQuery.insert` runs with `ignoreUnknownValues: true`, newly added columns (such as `dma_cps`) will be silently ignored by BigQuery unless your existing table's schema is updated. BigQuery rejects `bq update --schema` with `Precondition Failed` if new columns appear in the middle of the schema array; always re-run `bash deploy.sh` so the script fetches your live schema, appends only missing nullable columns to the end of existing top-level and `RECORD` arrays (preserving column order and custom columns), and applies the update cleanly.
 > * Tables created prior to commit `fe3e9ec` use ingestion-time partitioning (`_PARTITIONTIME`), whereas newly created tables partition on `event_timestamp`. BigQuery does not allow changing partitioning on an existing table in place, so filter on `_PARTITIONTIME` for older tables and `event_timestamp` for newer tables.
 
 > [!TIP]
@@ -169,7 +190,7 @@ The script will:
 
 3. **Set the Trigger**:
 	* Click on **Triggering**.
-	* Select or create a **Custom** trigger set to fire on **All Events** (or filter by specific Client/Event names).
+	* Select or create a **Custom** trigger set to fire on **Some Events** where `Client Name` **equals** `GA4` (recommended so only GA4 events are streamed), or **All Events** if you want all Common Event Data clients written to BigQuery.
 	* Name and save the trigger.
 
 4. **Publish**:
@@ -184,16 +205,17 @@ The script will:
 
 * **At-Most-Once Delivery**: Server-side Tag Manager does not automatically retry failed `BigQuery.insert` calls. If BigQuery rejects an insert, the events in that request are dropped and the tag logs an error line to Cloud Logging:
   `GA4 to BigQuery: BigQuery insertion failed: ...`
-* **Recommended Alerting**: Create a **Log-based Metric** and **Alerting Policy** in Google Cloud Monitoring on your sGTM Cloud Run service with the log filter:
+* **Recommended Alerting**: Create a **Log-based Metric** and **Alerting Policy** in Google Cloud Monitoring on your sGTM Cloud Run service with the log filter (`logToConsole` emits to `stdout`):
   ```text
   resource.type="cloud_run_revision"
+  logName=~"stdout"
   textPayload:"GA4 to BigQuery: BigQuery insertion failed"
   ```
-* **Common Rejection Reasons**: When `BigQuery.insert` rejects, the logged error payload contains per-row or request-level error objects (`[{"errors": [{"reason": "...", "message": "..."}]}]`):
+* **Common Rejection Reasons**: To prevent user PII (`ip_address`, `user_id`, `client_id`) from leaking into Cloud Logging, the tag logs only the sanitized error reason array (e.g. `["invalid"]`). In sGTM's `BigQuery.insert` API, non-row errors reject as `[{"reason": "..."}]` and per-row errors reject as `[{"errors": [{"reason": "..."}], "row": {...}}]` (no `message` field is exposed):
   * `accessDenied`: The Cloud Run service account is missing `roles/bigquery.dataEditor` on the dataset/project.
   * `notFound`: The configured `projectId`, `datasetId`, or `tableId` does not exist.
   * `invalid`: Schema mismatch (for example, a column was changed to a non-matching type in BigQuery).
-  * `stopped`: This row was not inserted because another row in the same batch request was invalid (when `skipInvalidRows` is `false`).
+  * `stopped`: Row was not inserted because another row in the same request was invalid (when `skipInvalidRows` is `false`).
 
 
 ---
@@ -204,7 +226,7 @@ The script will:
 *   **Measurement ID**
     *   Enter either the measurement ID for the hits you want written to BigQuery (e.g. `G-XXXXXXXXXX`), or enter `*` to match all measurement IDs. The field defaults to `*`.
 *   **Write IP Address**
-    *   Check the box (or provide a variable that resolves to `true` or `false`) to include the originating IP address in BigQuery using the `getRemoteAddress()` API.
+    *   Check the box (or provide a variable that resolves to `true` or `false`) to include the client IP address from Event Data (`ip_override`, populated automatically by the GA4 Client and compatible with GTM Transformations such as IP redaction/anonymization).
 *   **BigQuery Settings**
     *   Enter the Google Cloud Project ID, BigQuery Dataset ID, and BigQuery Table ID in their respective fields.
 
@@ -245,26 +267,37 @@ Enrich data **inside the sGTM container** before streaming it to BigQuery.
 
 ```javascript
 // Example: real-time REST API enrichment inside a custom sGTM tag template.
-// (eventRow, connectionInfo, options and data come from the surrounding tag code.)
+// (cleanRow, connectionInfo, options and data come from the surrounding tag code.)
 const sendHttpRequest = require('sendHttpRequest');
 const encodeUriComponent = require('encodeUriComponent');
+const makeString = require('makeString');
 const JSON = require('JSON');
 const BigQuery = require('BigQuery');
 
-const apiUrl = 'https://api.example.com/crm/user?id=' + encodeUriComponent(eventRow.user_id);
-
-sendHttpRequest(apiUrl, { method: 'GET', timeout: 1500 })
-  .then((response) => {
-    if (response.statusCode === 200) {
-      const crmData = JSON.parse(response.body);
-      eventRow.user_properties.push({
-        key: 'vip_tier',
-        value: { string_value: crmData.vip_tier }
-      });
-    }
-    return BigQuery.insert(connectionInfo, [eventRow], options);
-  })
+const insertEvent = () => BigQuery.insert(connectionInfo, [cleanRow], options)
   .then(() => data.gtmOnSuccess(), () => data.gtmOnFailure());
+
+if (!cleanRow.user_id) {
+  insertEvent();
+} else {
+  const apiUrl = 'https://api.example.com/crm/user?id=' + encodeUriComponent(cleanRow.user_id);
+
+  sendHttpRequest(apiUrl, { method: 'GET', timeout: 1500 })
+    .then((response) => {
+      if (response && response.statusCode === 200) {
+        const crmData = JSON.parse(response.body);
+        if (crmData && crmData.vip_tier !== undefined && crmData.vip_tier !== null) {
+          cleanRow.user_properties.push({
+            key: 'vip_tier',
+            value: { string_value: makeString(crmData.vip_tier) }
+          });
+        }
+      }
+    }, () => {
+      // Ignore enrichment timeout/network errors so the raw GA4 event is still written
+    })
+    .then(insertEvent);
+}
 ```
 
 ---
