@@ -7,12 +7,12 @@
 
 ## 概述
 
-本代码仓库包含 GA4 至 BigQuery 的服务端代码模板（Tag Template）以及 BigQuery 中对应数据表的架构（Schema）。该代码模板能够将服务端 Google 代码管理器（sGTM, Server-Side Google Tag Manager）接收到的 GA4 数据近乎实时地自动写入 BigQuery。每条匹配的数据都会作为独立的一行写入 BigQuery，并支持批量事件（Batch Events）、Consent Mode v2（同意义见模式 v2）以及 Google Ads 广告归因等功能。
+本代码仓库包含 GA4 至 BigQuery 的服务端代码模板（Tag Template）以及 BigQuery 中对应数据表的架构（Schema）。该代码模板基于 sGTM 标准的 Event Data API（`getAllEventData()`），能够将服务端 Google 代码管理器（sGTM, Server-Side Google Tag Manager）接收到的 GA4 事件近乎实时地自动写入 BigQuery。每条匹配事件都会作为独立的一行写入 BigQuery，完整支持批量 GA4 事件（无重复写入）、GTM Transformations、Consent Mode v2（意见征求模式 v2）、DMA 信号以及 Google Ads 广告归因等功能。
 
 
 ## 系统架构概览（集中式 GCP 项目架构）
 
-您所有的 sGTM 代码植入服务器都以 **Cloud Run** 服务的形式运行在**同一个** GCP 项目中——每个 GTM 服务端容器对应一个 Cloud Run 服务。所有服务的数据统一写入**一个集中式 BigQuery 项目**，每个容器使用**独立的数据集 (Dataset)**。Cloud Run 项目与 BigQuery 项目可以是同一个项目，也可以是两个不同的项目——下方步骤对两种方案均适用。
+您所有的 sGTM 服务器都以 **Cloud Run** 服务的形式运行在**同一个** GCP 项目中——每个 GTM 服务端容器对应一组 **Tagging Server + 按需缩容至 0 的 Preview Server（`*-preview`）**。所有 Tagging Server 的数据统一写入**一个集中式 BigQuery 项目**，每个容器使用**独立的数据集 (Dataset)**。Cloud Run 项目与 BigQuery 项目可以是同一个项目，也可以是两个不同的项目——下方步骤对两种方案均适用。
 
 这样可以避免"每个 GTM 容器一个 GCP 项目"带来的项目管理难题：统一结算、集中管理、IAM 权限简单清晰。
 
@@ -23,11 +23,11 @@
                                │ HTTPS 请求 (GA4 hits)
                                ▼
 ┌──────────────────────────────────────────────────────────────┐
-│ 2. sGTM GCP 项目（所有代码植入服务器集中在一个项目中）              |
+│ 2. sGTM GCP 项目（所有 Tagging 与 Preview 服务集中在一个项目）   │
 │                                                              │
-│    Cloud Run 服务 "gtm-server-site1"  ← GTM 容器 1            │
-│    Cloud Run 服务 "gtm-server-site2"  ← GTM 容器 2            │
-│    Cloud Run 服务 "gtm-server-..."    ← 每个容器一个服务        │
+│    gtm-server-site1 (+ -preview)  ← GTM 容器 1                │
+│    gtm-server-site2 (+ -preview)  ← GTM 容器 2                │
+│    gtm-server-...   (+ -preview)  ← 每个容器一组服务            │
 └──────────────────────────────┬───────────────────────────────┘
                                │ BigQuery Streaming API
                                ▼
@@ -36,7 +36,7 @@
 │                                                              │
 │    analytics_site1.events  ← 来自 gtm-server-site1 的数据     │
 │    analytics_site2.events  ← 来自 gtm-server-site2 的数据     │
-│    （每张表均按天分区与聚簇 Partitioned & Clustered）            │
+│    （每张表均按天分区并在 4 列上聚簇 Partitioned & Clustered）    │
 └──────────────────────────────────────────────────────────────┘
 ```
 
@@ -98,6 +98,7 @@ REGION="us-central1"             # <-- 选择离用户最近的 Cloud Run 区域
 CONTAINER_CONFIG="aWQ9..."       # <-- 步骤 1 中复制的容器配置字符串
 
 gcloud config set project "$PROJECT_ID"
+gcloud services enable run.googleapis.com --project="$PROJECT_ID"
 
 # 1. 部署预览服务器（Preview Server 必须严格保持 --max-instances=1）
 gcloud run deploy "${SERVICE_NAME}-preview" \
@@ -156,7 +157,7 @@ rm -rf sgtm-ga4-to-bigquery && git clone https://github.com/cloudymoma/sgtm-ga4-
 2. 在该项目中启用 BigQuery API (`bigquery.googleapis.com`)。
 3. 提示选择 **BigQuery 区域/位置 (Location/Region)**（例如 `US`、`EU`、`asia-northeast1`，默认 `US`）。
 4. 提示输入 **数据集 ID (Dataset ID)**（例如 `analytics_site1`）与 **数据表 ID (Table ID)**（例如 `events`）。
-5. 自动创建按 `event_timestamp` 按天分区（Partitioning）并在 `event_name`、`measurement_id`、`ga_session_id` 和 `client_id` 上聚簇（Clustering）的数据表（可选启用 `--require_partition_filter`），或对已存在数据表无损追加缺失的可空列。
+5. 对于**新建数据表**，可选提示是否对 `event_timestamp` 启用 `--require_partition_filter`（`[y/N]`），随后创建按 `event_timestamp` 按天分区并在 `event_name`、`measurement_id`、`ga_session_id` 和 `client_id` 上聚簇的数据表；对于**已存在数据表**，跳过建表并无损将缺失的可空列追加至实时 Schema 末尾。
 
 > [!IMPORTANT]
 > **升级现有部署环境**：
@@ -177,6 +178,7 @@ rm -rf sgtm-ga4-to-bigquery && git clone https://github.com/cloudymoma/sgtm-ga4-
 	* 在 **代码模板 (Tag Templates)** 区域点击 **新建 (New)**。
 	* 点击右上角的三个点菜单（更多操作），选择 **导入 (Import)**。
 	* 选择本地的 `template.tpl` 文件并点击 **保存 (Save)**。
+	* *（可选安全加固）*：模板采用最小权限的 `read_event_data`（替代原始 HTTP `read_request`），并在写入前调用 `queryPermission('access_bigquery', ...)` 校验权限。您可以在模板的 **权限 (Permissions)** 标签页中，将 `Accesses BigQuery` 从 `*` 收窄至指定的 Project、Dataset 与 Table ID。
 
 2. **创建代码 (Tag)**：
 	* 进入 **代码 (Tags)** 并点击 **新建 (New)**。
@@ -203,8 +205,9 @@ rm -rf sgtm-ga4-to-bigquery && git clone https://github.com/cloudymoma/sgtm-ga4-
 
 ## 可靠性与监控告警 (Reliability & Monitoring)
 
-* **至多一次投递 (At-Most-Once Delivery)**：服务端 GTM 不会自动重试失败的 `BigQuery.insert` 请求。一旦某次插入被 BigQuery 拒绝，该请求中的事件将被丢弃，且模板会向 Cloud Logging 输出一条错误日志：
+* **至多一次投递 (At-Most-Once Delivery)**：服务端 GTM 不会自动重试失败的 `BigQuery.insert` 请求。一旦某次插入被 BigQuery 拒绝，该事件将被丢弃，且模板会向 Cloud Logging 输出一条错误日志：
   `GA4 to BigQuery: BigQuery insertion failed: ...`
+  （若在模板权限中收窄了 `Accesses BigQuery` 且与配置的目标表不匹配，模板会记录 `GA4 to BigQuery: BigQuery write permission denied for configured table.` 并安全失败。）
 * **推荐配置告警**：在 Google Cloud Monitoring 中针对运行 sGTM 的 Cloud Run 服务创建**基于日志的指标 (Log-based Metric)** 并配置告警策略（`logToConsole` 输出至 `stdout`）：
   ```text
   resource.type="cloud_run_revision"
@@ -215,7 +218,7 @@ rm -rf sgtm-ga4-to-bigquery && git clone https://github.com/cloudymoma/sgtm-ga4-
   * `accessDenied`：Cloud Run 服务账号缺少目标数据集/项目上的 `roles/bigquery.dataEditor` 权限。
   * `notFound`：配置的 `projectId`、`datasetId` 或 `tableId` 不存在。
   * `invalid`：Schema 类型不匹配（例如手动修改了 BigQuery 表列类型导致不兼容）。
-  * `stopped`：由于同一请求中的另一行数据无效（当 `skipInvalidRows` 为 `false` 时），该行未被尝试插入。
+  * `stopped`：同一请求中的另一行数据无效导致该行未被尝试插入（适用于自行扩展为单次多行写入且 `skipInvalidRows: false` 的场景）。
 
 
 ---
@@ -234,17 +237,18 @@ rm -rf sgtm-ga4-to-bigquery && git clone https://github.com/cloudymoma/sgtm-ga4-
 ## 采集的数据与 Schema 详情
 
 该模板采集以下数据：
-*   标准 GA4 事件参数 (`event_name`, `event_timestamp`, `ga_session_id`, `ga_session_number`, `session_engagement`, `page_location`, `page_title`, `page_referrer`, `page_encoding`, `language`, `screen_resolution` 等)
-*   流量与广告系列归因 (`gclid`, `dclid`, `gbraid`, `wbraid`, `gclsrc`, `_gl`, `gad_source`, `source`, `medium`, `campaign`, `term`, `content`, `creative_format`, `marketing_tactic`, `source_platform`, `campaign_id`)
+*   标准 GA4 事件与协议元数据 (`event_name`, `event_timestamp`, `measurement_id`, `client_id`, `user_id`, `ga_session_id`, `ga_session_number`, `session_engagement`, `engagement_time_msec`, `request_count`, `protocol_version`, `gtm_version`, `page_location`, `page_hostname`, `page_path`, `page_title`, `page_referrer`, `page_encoding`, `ir`, `language`, `screen_resolution`, `currency`, `value`，以及移动应用字段 `firebase_app_id`, `app_instance_id`, `app_version`, `app_name`, `app_installer_id`)
+*   流量与广告系列归因 (`gclid`, `dclid`, `gbraid`, `wbraid`, `gclsrc`, `_gl`, `gad_source`, `source`, `medium`, `campaign`, `term`, `content`, `creative_format`, `marketing_tactic`, `source_platform`, `campaign_id` —— 从 GA4/Ads 事件参数自动映射，并支持从 `page_location` URL 自动补全缺失的着陆页归因参数以及 `page_hostname` / `page_path`)
 *   用户授权同意状态 (Consent States)：Consent Mode v1 (`gcs`)、Consent Mode v2 (`gcd`)、数字市场法案 (`dma`, `dma_cps`) 以及非个性化广告 (`npa`)
 *   自定义事件参数 (`event_params` 键值对数组，包含 `string_value`, `int_value`, `float_value`)
 *   自定义用户属性 (`user_properties` 键值对数组，包含 `string_value`, `int_value`, `float_value`)
 *   电子商务商品数组 (`items`)
 
 ### 未采集的数据
+*   默认刻意排除结构化 PII (`user_data`) 与 User-Agent Client Hints (`client_hints`)，避免将非 Schema 敏感数据发送至 BigQuery
 *   服务端推导的地理位置信息（国家/地区、省份、城市），除非在自定义参数中显式传递
 *   Google Signals 数据
-*   依赖于服务端解析 User-Agent 字符串的维度（会完整采集原始 User-Agent 字符串）
+*   依赖于服务端解析 User-Agent 字符串的维度（会完整采集原始 `user_agent` 字符串）
 
 
 ---
@@ -267,7 +271,8 @@ rm -rf sgtm-ga4-to-bigquery && git clone https://github.com/cloudymoma/sgtm-ga4-
 
 ```javascript
 // 示例：在自定义 sGTM 代码模板内部使用 REST API 进行实时数据富化。
-// （cleanRow、connectionInfo、options 与 data 均来自模板中已有的上下文代码。）
+// （cleanRow、connectionInfo、options 与 data 均来自模板中已有的上下文代码；
+//  若采用此示例，请在模板权限中添加针对 https://api.example.com/* 的「发送 HTTP 请求」权限。）
 const sendHttpRequest = require('sendHttpRequest');
 const encodeUriComponent = require('encodeUriComponent');
 const makeString = require('makeString');

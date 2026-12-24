@@ -7,12 +7,12 @@ This is not an officially supported Google product.
 
 ## Summary
 
-This repository contains the code for the GA4 to BigQuery Tag template and the schema for the corresponding table in BigQuery. The tag template automatically streams GA4 hits from Server-Side Google Tag Manager (sGTM) to BigQuery in near real-time. Each hit is written as a separate row in BigQuery with support for batched events, Consent Mode v2, and Google Ads traffic attribution.
+This repository contains the code for the GA4 to BigQuery Tag template and the schema for the corresponding table in BigQuery. The tag template automatically streams GA4 events from Server-Side Google Tag Manager (sGTM) to BigQuery in near real-time using sGTM's Event Data API (`getAllEventData()`). Each event is written as a separate row in BigQuery with full support for batched GA4 hits (without duplicate writes), GTM Transformations, Consent Mode v2, DMA signals, and Google Ads traffic attribution.
 
 
 ## Architecture Overview (Centralized GCP Projects)
 
-All of your sGTM tagging servers run as **Cloud Run** services in **one** GCP project — one Cloud Run service per GTM server container. Every service streams its data into **one centralized BigQuery project**, with a **separate dataset per container**. The Cloud Run project and the BigQuery project can be the same project, or two different ones — the steps below work for both setups.
+All of your sGTM servers run as **Cloud Run** services in **one** GCP project — one Tagging Server + one scale-to-zero Preview Server (`*-preview`) per GTM server container. Every Tagging Server streams its data into **one centralized BigQuery project**, with a **separate dataset per container**. The Cloud Run project and the BigQuery project can be the same project, or two different ones — the steps below work for both setups.
 
 This avoids the classic "one GCP project per GTM container" sprawl: unified billing, one place to look, and simple IAM permissions.
 
@@ -23,11 +23,11 @@ This avoids the classic "one GCP project per GTM container" sprawl: unified bill
                                │ HTTPS (GA4 hits)
                                ▼
 ┌──────────────────────────────────────────────────────────────┐
-│ 2. sGTM GCP Project (ALL tagging servers in ONE project)     │
+│ 2. sGTM GCP Project (ALL tagging & preview servers together) │
 │                                                              │
-│    Cloud Run service "gtm-server-site1"  ← GTM container 1   │
-│    Cloud Run service "gtm-server-site2"  ← GTM container 2   │
-│    Cloud Run service "gtm-server-..."    ← one per container │
+│    gtm-server-site1 (+ -preview)  ← GTM container 1          │
+│    gtm-server-site2 (+ -preview)  ← GTM container 2          │
+│    gtm-server-...   (+ -preview)  ← one pair per container   │
 └──────────────────────────────┬───────────────────────────────┘
                                │ BigQuery Streaming API
                                ▼
@@ -36,7 +36,7 @@ This avoids the classic "one GCP project per GTM container" sprawl: unified bill
 │                                                              │
 │    analytics_site1.events  ← data from gtm-server-site1      │
 │    analytics_site2.events  ← data from gtm-server-site2      │
-│    (each table Partitioned by Day & Clustered)               │
+│    (each table Partitioned by Day & Clustered on 4 columns)  │
 └──────────────────────────────────────────────────────────────┘
 ```
 
@@ -98,6 +98,7 @@ REGION="us-central1"             # <-- closest Cloud Run region (e.g. europe-wes
 CONTAINER_CONFIG="aWQ9..."       # <-- the Container Config string from Step 1
 
 gcloud config set project "$PROJECT_ID"
+gcloud services enable run.googleapis.com --project="$PROJECT_ID"
 
 # 1. Deploy the Preview Server (max-instances MUST be 1 for GTM Preview mode)
 gcloud run deploy "${SERVICE_NAME}-preview" \
@@ -156,7 +157,7 @@ The script will:
 2. Enable the BigQuery API (`bigquery.googleapis.com`) in that project.
 3. Prompt for your **BigQuery Location/Region** (e.g. `US`, `EU`, `asia-northeast1`, default: `US`).
 4. Prompt for your **Dataset ID** (e.g. `analytics_site1`) and **Table ID** (e.g. `events`).
-5. Create the dataset and table (partitioned daily on `event_timestamp` and clustered on `event_name`, `measurement_id`, `ga_session_id`, and `client_id`, with optional `--require_partition_filter`), or safely append any missing nullable columns to an existing table.
+5. For a **new table**, optionally prompt whether to enable `--require_partition_filter` on `event_timestamp` (`[y/N]`), then create the dataset and table partitioned daily on `event_timestamp` and clustered on `event_name`, `measurement_id`, `ga_session_id`, and `client_id`. For an **existing table**, skip table recreation and safely append only missing nullable columns to the end of the live schema.
 
 > [!IMPORTANT]
 > **Upgrading an Existing Deployment**:
@@ -177,6 +178,7 @@ The script will:
 	* Under **Tag Templates**, click **New**.
 	* Click the three dots menu (overflow menu) in the upper-right corner and select **Import**.
 	* Select `template.tpl` and click **Save**.
+	* *(Optional Security Hardening)*: The template uses least-privilege `read_event_data` (instead of raw HTTP `read_request`) and checks `queryPermission('access_bigquery', ...)` before writing. In the template's **Permissions** tab, you may restrict `Accesses BigQuery` from `*` to your specific Project, Dataset, and Table IDs.
 
 2. **Create the Tag**:
 	* Navigate to **Tags** and click **New**.
@@ -203,8 +205,9 @@ The script will:
 
 ## Reliability & Monitoring
 
-* **At-Most-Once Delivery**: Server-side Tag Manager does not automatically retry failed `BigQuery.insert` calls. If BigQuery rejects an insert, the events in that request are dropped and the tag logs an error line to Cloud Logging:
+* **At-Most-Once Delivery**: Server-side Tag Manager does not automatically retry failed `BigQuery.insert` calls. If BigQuery rejects an insert, that event is dropped and the tag logs an error line to Cloud Logging:
   `GA4 to BigQuery: BigQuery insertion failed: ...`
+  (If `Accesses BigQuery` template permissions are restricted and do not match the configured table, the tag logs `GA4 to BigQuery: BigQuery write permission denied for configured table.` and fails gracefully.)
 * **Recommended Alerting**: Create a **Log-based Metric** and **Alerting Policy** in Google Cloud Monitoring on your sGTM Cloud Run service with the log filter (`logToConsole` emits to `stdout`):
   ```text
   resource.type="cloud_run_revision"
@@ -215,7 +218,7 @@ The script will:
   * `accessDenied`: The Cloud Run service account is missing `roles/bigquery.dataEditor` on the dataset/project.
   * `notFound`: The configured `projectId`, `datasetId`, or `tableId` does not exist.
   * `invalid`: Schema mismatch (for example, a column was changed to a non-matching type in BigQuery).
-  * `stopped`: Row was not inserted because another row in the same request was invalid (when `skipInvalidRows` is `false`).
+  * `stopped`: Row was not inserted because another row in the same request was invalid (applicable if customized to insert multi-row batches with `skipInvalidRows: false`).
 
 
 ---
@@ -234,17 +237,18 @@ The script will:
 ## Data Collected & Schema Details
 
 The tag captures:
-*   Standard GA4 Event parameters (`event_name`, `event_timestamp`, `ga_session_id`, `ga_session_number`, `session_engagement`, `page_location`, `page_title`, `page_referrer`, `page_encoding`, `language`, `screen_resolution`, etc.)
-*   Traffic & Campaign attribution (`gclid`, `dclid`, `gbraid`, `wbraid`, `gclsrc`, `_gl`, `gad_source`, `source`, `medium`, `campaign`, `term`, `content`, `creative_format`, `marketing_tactic`, `source_platform`, `campaign_id`)
+*   Standard GA4 Event & protocol metadata (`event_name`, `event_timestamp`, `measurement_id`, `client_id`, `user_id`, `ga_session_id`, `ga_session_number`, `session_engagement`, `engagement_time_msec`, `request_count`, `protocol_version`, `gtm_version`, `page_location`, `page_hostname`, `page_path`, `page_title`, `page_referrer`, `page_encoding`, `ir`, `language`, `screen_resolution`, `currency`, `value`, plus mobile app fields `firebase_app_id`, `app_instance_id`, `app_version`, `app_name`, `app_installer_id`)
+*   Traffic & Campaign attribution (`gclid`, `dclid`, `gbraid`, `wbraid`, `gclsrc`, `_gl`, `gad_source`, `source`, `medium`, `campaign`, `term`, `content`, `creative_format`, `marketing_tactic`, `source_platform`, `campaign_id` — mapped from GA4/Ads event parameters with automatic URL query fallback from `page_location`, along with `page_hostname` and `page_path`)
 *   Consent states: Consent Mode v1 (`gcs`), Consent Mode v2 (`gcd`), Digital Markets Act (`dma`, `dma_cps`), and Non-Personalized Ads (`npa`)
 *   Custom event parameters (`event_params` array of key-value records including `string_value`, `int_value`, and `float_value`)
 *   Custom user properties (`user_properties` array of key-value records including `string_value`, `int_value`, and `float_value`)
 *   Ecommerce items array (`items`)
 
 ### Data Not Collected
+*   Structured PII (`user_data`) and User-Agent Client Hints (`client_hints`) are intentionally excluded from the BigQuery payload by default
 *   Geographic information derived server-side (country, region, city) unless forwarded in custom parameters
 *   Google Signals data
-*   Dimensions that rely on server-side parsing of the user agent string (raw user-agent string is collected)
+*   Dimensions that rely on server-side parsing of the user agent string (raw `user_agent` string is collected)
 
 
 ---
@@ -267,7 +271,8 @@ Enrich data **inside the sGTM container** before streaming it to BigQuery.
 
 ```javascript
 // Example: real-time REST API enrichment inside a custom sGTM tag template.
-// (cleanRow, connectionInfo, options and data come from the surrounding tag code.)
+// (cleanRow, connectionInfo, options and data come from the surrounding tag code;
+//  add the "Sends HTTP Requests" permission for https://api.example.com/* in the template.)
 const sendHttpRequest = require('sendHttpRequest');
 const encodeUriComponent = require('encodeUriComponent');
 const makeString = require('makeString');
